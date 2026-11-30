@@ -133,7 +133,7 @@ const gitBash = 'C:/Program Files/Git/bin/bash.exe';
 const bash = process.platform === 'win32' && fs.existsSync(gitBash) ? gitBash : 'bash';
 if (spawnSync(bash, ['-c', 'command -v awk'], { encoding: 'utf8' }).status === 0) {
   const j = ['# Journal', ''];
-  for (let i = 0; i < 25; i++) j.push(`### 2026-10-${String(25 - i).padStart(2, '0')} — session ${String(i).padStart(8, '0')}`, ...(i === 0 || i === 4 ? [`- In short (covers 11 lines): whole session ${i}`] : []), `- Summary number ${i} éàü ${'word '.repeat(i === 5 ? 60 : 3)}`, ...(i === 0 ? Array.from({ length: 10 }, (_, k) => `- later line ${k}`) : []), '- Next: n', `- 2026-10-01 — event ${i} [toolu_e]`, '- Files: `x.js`', '');
+  for (let i = 0; i < 25; i++) j.push(`### 2026-10-${String(25 - i).padStart(2, '0')} — session ${String(i).padStart(8, '0')}`, ...(i === 0 || i === 4 ? [`- In short (covers 11 lines): whole session ${i}`] : []), `- Summary number ${i} éàü ${'word '.repeat(i === 5 ? 60 : 3)}`, ...(i === 0 ? Array.from({ length: 10 }, (_, k) => `- later line ${k}`) : []), '- Next: n', `- 2026-10-01 — event ${i} [toolu_e]`, ...(i === 0 ? Array.from({ length: 5 }, (_, k) => `- 2026-10-01 — extra ${k}`) : []), '- Files: `x.js`', '');
   fs.writeFileSync(P('JOURNAL.md'), j.join('\n'));
   const r = spawnSync(bash, [path.join(__dirname, '..', 'inject-journal.sh')], { encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: root, HOME: home } });
   assert.strictEqual(r.status, 0, 'inject-journal exits 0: ' + r.stderr);
@@ -146,7 +146,8 @@ if (spawnSync(bash, ['-c', 'command -v awk'], { encoding: 'utf8' }).status === 0
   assert(c.includes('### 2026-10-25 — session 00000000\n- In short (covers 11 lines): whole session 0\n- Next: n\n- (+5 earlier lines in JOURNAL.md)\n- later line 4\n') && c.includes('- later line 9\n') && !c.includes('later line 3'), 'fixed-size block: In short, Next, count, 6 newest lines: ' + c.split('## Recent notes')[0]);
   assert(!/Next:|event \d/.test(idx), 'index uses the summary line, not Next or events');
   const notes = (c.split('## Recent notes')[1] || '').split('\n## ')[0];
-  assert(/^- 2026-10-01 — event 0$/m.test(notes) && /event 24$/m.test(notes) && !notes.includes('toolu_e'), 'notes: newest dated lines of every session, evidence id dropped: ' + notes);
+  assert(/^- 2026-10-01 — event 0$/m.test(notes) && /event 8$/m.test(notes) && !/event 9$/m.test(notes) && !notes.includes('toolu_e'), 'notes: 12 newest dated lines, evidence id dropped: ' + notes);
+  assert(/extra 2$/m.test(notes) && !/extra 3$/m.test(notes), 'notes: at most 4 per session: ' + notes);
   assert(!/event \d/.test(c.split('## Recent notes')[0]), 'a note is listed once, not again inside its full block');
   const long = idx.split('\n').find(l => l.includes('number 5 '));
   assert(long && long.length <= 160 + 20 && long.endsWith(' …'), 'long summary cut on a word: ' + long);

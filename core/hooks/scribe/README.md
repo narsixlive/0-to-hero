@@ -38,7 +38,8 @@ The repo's `.claude/settings.json` calls `~/.claude/hooks/inject-learnings.sh`: 
 `~/.claude/settings.json`: the trigger on both events (`async: true` so the session never waits), the journal injector on `SessionStart` (global: silent outside Durcir projects):
 
 ```json
-"SessionStart": [{ "hooks": [{ "type": "command", "command": "bash ~/.claude/hooks/inject-journal.sh", "timeout": 75 }] }],
+"SessionStart": [{ "hooks": [{ "type": "command", "command": "bash ~/.claude/hooks/inject-journal.sh", "timeout": 75 },
+                              { "type": "command", "command": "bash ~/.claude/hooks/inject-learnings.sh --facts" }] }],
 "Stop":         [{ "hooks": [{ "type": "command", "command": "node ~/.claude/hooks/scribe/scribe-trigger.js", "timeout": 10, "async": true },
                               { "type": "command", "command": "node ~/.claude/hooks/scribe/scribe-trigger.js --inbox", "timeout": 10 }] }],
 "SessionEnd":   [{ "hooks": [{ "type": "command", "command": "node ~/.claude/hooks/scribe/scribe-trigger.js", "timeout": 10, "async": true }] }],
@@ -66,7 +67,7 @@ On Windows use the full `node.exe` path (and a hidden-console launcher if the St
 | `CANDIDATE_DAYS` / `PROPOSAL_DAYS` (constants) | 30 / 60 | expiry of an unreviewed candidate / proposal to its archive section |
 | `JOURNAL_BLOCKS`, `JOURNAL_BLOCK_DID`, `JOURNAL_BLOCK_CAP`, `JOURNAL_STATE_CAP`, `JOURNAL_MAX_CHARS` | 3, 6, 1800, 500, 9000 | `inject-journal.sh` budgets (chars, whole lines only) |
 | `JOURNAL_INDEX`, `JOURNAL_INDEX_CAP` | 15, 160 | older blocks listed as one index line each (0 = none), chars of summary per line |
-| `JOURNAL_NOTES`, `JOURNAL_NOTE_CAP` | 30, 170 | newest notes of the project injected at start (0 = none), chars per note |
+| `JOURNAL_NOTES`, `JOURNAL_NOTES_PER`, `JOURNAL_NOTE_CAP` | 12, 4, 170 | newest notes of the project injected at start (0 = none), at most per session, chars per note |
 | `MAX_NOTES` (constant) | 8 | notes the scribe may write per run |
 | `FILE_MEMORY_CAP` | 2500 | chars injected by `file-memory.js` per file |
 | `SCRIBE_DISCORD_WEBHOOK` | unset | webhook URL for budget / failure alerts |

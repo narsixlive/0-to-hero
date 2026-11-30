@@ -150,6 +150,19 @@ assert.strictEqual(lines('usage.jsonl').length, 3, 'every failed call charged');
 assert.strictEqual(lines('queue.jsonl').length, 0, 'given up after 3 failures: not re-queued');
 assert.ok(!fs.existsSync(path.join(st, 'fail-s1')), 'failure counter cleared on give-up');
 assert.strictEqual(JSON.parse(lines('cursors/s1.json')[0]).line, 1, 'cursor advanced past the failing delta');
+// An early return (nothing queued) leaves no queue.<pid>.processing orphan behind.
+fs.writeFileSync(path.join(st, 'queue.jsonl'), '');
+run();
+assert.deepStrictEqual(fs.readdirSync(st).filter(f => f.endsWith('.processing')), [], 'no orphan taken file');
+
+// Long texts keep head + tail; an Agent/Task report gets the larger cap, other tool results stay head-only.
+const { render } = require('./scribe-worker.js');
+const long = 'H'.repeat(1000) + 'M'.repeat(2000) + 'T'.repeat(700);
+const aOut = render({ type: 'assistant', message: { content: [{ type: 'text', text: long }, { type: 'tool_use', id: 'toolu_ag', name: 'Agent', input: { description: 'd' } }] } });
+assert.ok(aOut.includes('H'.repeat(900) + ' …[3700 chars]… ' + 'T'.repeat(600)) && !aOut.includes('M'), 'assistant head + tail: ' + aOut.slice(0, 80));
+const rOut = render({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_ag', content: long }, { type: 'tool_result', tool_use_id: 'toolu_other', content: long }] } }).split('\n');
+assert.ok(rOut[0].endsWith('T'.repeat(500)) && rOut[0].includes('H'.repeat(1000) + 'M'.repeat(500) + ' …'), 'agent report head 1500 + tail 500');
+assert.ok(rOut[1].endsWith(' …[3700 chars]') && !rOut[1].includes('TT'), 'other tool result: head only');
 
 // A successful model call, stubbed: a node script that saves the prompt and answers an empty proposal.
 const stub = path.join(tmp, 'stub-claude.js'); const promptFile = path.join(tmp, 'prompt.txt');

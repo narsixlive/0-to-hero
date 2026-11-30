@@ -309,13 +309,19 @@ function expire(root, wss = []) {
     // [log] proposals are a pre-journal leftover: /memorise has no topic for them, so they would wait forever.
     const retired = items.filter(l => !SETTLED.test(l) && l.startsWith('- [log] '));
     const stale = items.filter(l => !SETTLED.test(l) && !retired.includes(l) && lineDate(l) && daysAgo(lineDate(l)) >= PROPOSAL_DAYS);
-    if (settled.length || retired.length || stale.length) {
-      text = replaceSection(text, 'Proposals', props.split('\n').filter(l => !settled.includes(l) && !retired.includes(l) && !stale.includes(l)).join('\n'));
+    // A proposal line in ## Facts is a misfiled drain (2026-11-26: 8 settled proposals injected 4 days as current truth).
+    const facts = sectionBody(text, 'Facts');
+    const misfiled = facts === null ? [] : facts.split('\n').filter(l => /^- \[[a-z]+\] /.test(l));
+    if (settled.length || retired.length || stale.length || misfiled.length) {
+      if (props !== null) text = replaceSection(text, 'Proposals', props.split('\n').filter(l => !settled.includes(l) && !retired.includes(l) && !stale.includes(l)).join('\n'));
+      if (misfiled.length) text = replaceSection(text, 'Facts', facts.split('\n').filter(l => !misfiled.includes(l)).join('\n'));
       if (sectionBody(text, 'Proposals archive') === null) text = /^## ADR archive/m.test(text) ? text.replace(/^## ADR archive/m, ARCHIVE_HEADER + '## ADR archive') : text.replace(/\s*$/, '') + '\n\n' + ARCHIVE_HEADER;
       for (const l of settled) text = appendTo(text, 'Proposals archive', l);
       for (const l of retired) text = appendTo(text, 'Proposals archive', `${l} (retired ${today()}: events live in JOURNAL.md)`);
       for (const l of stale) text = appendTo(text, 'Proposals archive', `${l} (expired ${today()})`);
+      for (const l of misfiled) text = appendTo(text, 'Proposals archive', `${l} (moved out of Facts ${today()})`);
       atomicWrite(dec, text);
+      if (misfiled.length) done.push(`${misfiled.length} proposal line(s) moved out of Facts`);
       if (settled.length) done.push(`${settled.length} settled proposal(s) archived`);
       if (retired.length) done.push(`${retired.length} [log] proposal(s) retired`);
       if (stale.length) done.push(`${stale.length} proposal(s) expired`);
@@ -517,6 +523,11 @@ if (require.main === module && process.argv.includes('--selftest')) {
   // A fact the owner declined is not queued again when the scribe sees it another day; a different value still is.
   assert(applyFactKV(root, { date: old(0), key: 'Tagged', value: 't', evidence: 'toolu_again' }) === false && !sectionBody(fs.readFileSync(path.join(root, 'DECISIONS.md'), 'utf8'), 'Proposals').includes('Tagged'), 'declined fact stays declined');
   assert(applyFactKV(root, { date: old(0), key: 'Tagged', value: 'other', evidence: 'toolu_again' }) === '+1 proposal (fact)', 'a new value of a declined key is a new proposal');
+  // A drain that wrote settled proposals into ## Facts: the [fix]/[fact] lines move to the archive, real facts stay.
+  const dec5 = fs.readFileSync(path.join(root, 'DECISIONS.md'), 'utf8');
+  fs.writeFileSync(path.join(root, 'DECISIONS.md'), replaceSection(dec5, 'Facts', sectionBody(dec5, 'Facts').replace(/\n- /, `\n- [fix] [web] misfiled fix (${old(2)}) [toolu_m] (done ${old(1)})\n- [fact] **Misfiled**: m (${old(2)}) [toolu_m] (declined ${old(1)})\n- `)));
+  const ex5 = expire(root, ['web']), f5 = sectionBody(fs.readFileSync(path.join(root, 'DECISIONS.md'), 'utf8'), 'Facts');
+  assert(ex5.includes('2 proposal line(s) moved out of Facts') && !/misfiled|Misfiled/.test(f5) && f5.includes('**Prod host**') && /\*\*Misfiled\*\*: m .*\(moved out of Facts [\d-]+\)/.test(sectionBody(fs.readFileSync(path.join(root, 'DECISIONS.md'), 'utf8'), 'Proposals archive')), 'misfiled Facts lines archived, real facts kept: ' + ex5 + f5);
   // Owner-quoted fact: written straight to Facts (new key and changed value), traced in the archive with the old value.
   const dq = () => fs.readFileSync(path.join(root, 'DECISIONS.md'), 'utf8');
   assert.strictEqual(applyFactKV(root, { date: old(0), key: 'Send window', value: 'weekdays 9-11', evidence: 'owner said: on envoie en semaine de 9h à 11h' }), 'fact written (owner quote): Send window');

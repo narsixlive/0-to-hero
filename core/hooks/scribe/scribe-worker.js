@@ -44,7 +44,12 @@ const MAX_NOTES = 8;              // notes ("log" items) kept per run: written t
 const MIN_USER_CHARS = 40;       // a USER line this long counts as signal
 const TOOL_OUT_CAP = 600;         // non-error tool results
 const ERR_CAP = 1500;             // errors verbatim up to this
-const ASSISTANT_CAP = 1500;
+// Long texts keep head + tail: an end-of-task report puts its conclusions and next steps last (head only cut 14 % of
+// assistant messages and 44 % of subagent report text, 2026-11-30).
+const ASSISTANT_HEAD = 900, ASSISTANT_TAIL = 600;
+const AGENT_HEAD = 1500, AGENT_TAIL = 500;   // Agent/Task results: the subagent's whole report
+const clipHT = (t, head, tail) => t.length > head + tail ? `${t.slice(0, head)} …[${t.length} chars]… ${t.slice(-tail)}` : t;
+const agentCalls = new Set();   // tool_use ids of Agent/Task calls, filled as the delta is rendered (oldest first)
 const MAX_APPLY_FAILURES = 3;     // after this many failed applies of the same delta, advance and alert
 // Pinned, not the `sonnet` alias: 5.5 does not think on this task (−38 % per run, bench 2026-11-24). Safe only because
 // the session summary is append-only (the writer accumulates, the model never restates). usage.jsonl logs the model served.
@@ -121,8 +126,8 @@ function render(j) {
       if (b.type === 'tool_result') {
         let t = typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map(x => x.text || '').join('\n') : '';
         t = t.replace(/\s+/g, ' ').trim();
-        const cap = b.is_error ? ERR_CAP : TOOL_OUT_CAP;
-        if (t.length > cap) t = t.slice(0, cap) + ` …[${t.length} chars]`;
+        if (agentCalls.has(b.tool_use_id)) t = clipHT(t, AGENT_HEAD, AGENT_TAIL);
+        else { const cap = b.is_error ? ERR_CAP : TOOL_OUT_CAP; if (t.length > cap) t = t.slice(0, cap) + ` …[${t.length} chars]`; }
         out.push(`RESULT${b.is_error ? ' ERROR' : ''} ${b.tool_use_id}: ${t}`);
       }
     }
@@ -131,8 +136,9 @@ function render(j) {
   if (j.type === 'assistant' && Array.isArray(c)) {
     const out = [];
     for (const b of c) {
-      if (b.type === 'text' && b.text) { let t = b.text.trim(); if (t.length > ASSISTANT_CAP) t = t.slice(0, ASSISTANT_CAP) + ' …'; out.push(`ASSISTANT: ${t}`); }
+      if (b.type === 'text' && b.text) out.push(`ASSISTANT: ${clipHT(b.text.trim(), ASSISTANT_HEAD, ASSISTANT_TAIL)}`);
       if (b.type === 'tool_use') {
+        if (b.name === 'Agent' || b.name === 'Task') agentCalls.add(b.id);
         const i = b.input || {};
         const arg = i.file_path || i.command || i.pattern || i.description || JSON.stringify(i);
         out.push(`TOOL ${b.id} ${b.name}: ${String(arg).replace(/\s+/g, ' ').slice(0, 200)}`);
@@ -420,6 +426,8 @@ function main() {
   const qf = path.join(STATE, 'queue.jsonl');
   const taken = path.join(STATE, `queue.${process.pid}.processing`);
   const requeue = entries => { if (!DRY && entries.length) fs.appendFileSync(qf, entries.map(e => JSON.stringify(e)).join('\n') + '\n'); };
+  // Every exit that settled or re-queued its entries drops the taken file (an orphan waited for the project's next Stop).
+  const release = () => { if (!DRY) try { fs.unlinkSync(taken); } catch {} };
   const setCursor = (id, line) => { if (!DRY) fs.writeFileSync(path.join(STATE, 'cursors', `${id}.json`), JSON.stringify({ line, ts: Date.now() })); };
   const failFile = id => path.join(STATE, `fail-${id}`);
   const failures = id => { try { return Number(fs.readFileSync(failFile(id), 'utf8')) || 0; } catch { return 0; } };
@@ -450,11 +458,12 @@ function main() {
       const prev = bySession.get(e.session_id);
       bySession.set(e.session_id, { ...e, since: Math.min(e.since || e.ts || Date.now(), prev?.since ?? Infinity), flush: !!(FLUSH || e.flush || prev?.flush) });
     }
-    if (!bySession.size) { log('nothing queued'); return; }
+    if (!bySession.size) { release(); log('nothing queued'); return; }
 
     const used = tokensToday();
     if (used >= DAILY_BUDGET) {
       requeue([...bySession.values()]);
+      release();
       alert(`scribe: daily budget reached (${(used / 1e6).toFixed(2)}M tokens, all projects) — ${bySession.size} session delta(s) pending, processed tomorrow`);
       log(`budget reached ${used}`); return;
     }
@@ -479,7 +488,7 @@ function main() {
     }
     requeue(waiting);
     q = batch.map(b => b.e); // from here the outer catch puts back only the batch: `waiting` is already queued
-    if (!batch.length) { fs.writeFileSync(path.join(STATE, 'last-run'), String(Date.now())); return; }
+    if (!batch.length) { release(); fs.writeFileSync(path.join(STATE, 'last-run'), String(Date.now())); return; }
 
     // One call for the whole project. If the per-run cap forces a cut, the cut delta is re-read next run (cursor = cut line).
     const per = Math.floor(MAX_PROMPT_DELTA / batch.length);

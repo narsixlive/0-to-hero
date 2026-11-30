@@ -30,9 +30,19 @@ while [[ ! ( -f "${cwd}/CLAUDE.md" && -f "${cwd}/DECISIONS.md" ) ]]; do
 done
 [[ -n "${INJECT_PRINT_ROOT:-}" ]] && { echo "${cwd}"; exit 0; }   # root.check.js parity probe
 
+# Two outputs, each with its own 10k cap (rules + Facts + Ledger outgrew one: 11.5k measured 2026-11-30):
+#   `inject-learnings.sh --facts` (global, ~/.claude/settings.json) → Facts + Ledger only;
+#   `inject-learnings.sh` (per project) → rules + layout check, and Facts + Ledger too while no --facts hook is registered.
+mode=all
+if [[ "${1:-}" == "--facts" ]]; then
+    mode=facts
+elif grep -qsF 'inject-learnings.sh --facts' "${HOME}/.claude/settings.json" "${cwd}/.claude/settings.json" "${cwd}/.claude/settings.local.json"; then
+    mode=rules
+fi
+
 # Collect Learnings per workspace.
 output=""
-while IFS= read -r mem_file; do
+[[ "${mode}" != facts ]] && while IFS= read -r mem_file; do
     # Workspace name = immediate parent folder of the memory file (e.g., src, planning, docs).
     workspace_dir="$(dirname "${mem_file}")"
     workspace_name="$(basename "${workspace_dir}")"
@@ -76,7 +86,7 @@ done < <(find "${cwd}" -maxdepth 2 \( -name "LEARNINGS.md" -o -name "CONTEXT.md"
 # capped at FACTS_CAP lines as a safety net; the dated `## Ledger` becomes a log and its window drops to 5.
 facts=""
 ledger=""
-if [[ -f "${cwd}/DECISIONS.md" ]]; then
+if [[ "${mode}" != rules && -f "${cwd}/DECISIONS.md" ]]; then
     # Keys are appended at the bottom, so the LAST cap lines are the newest: a new key is never the one left out.
     facts="$(awk -v cap="${FACTS_CAP:-40}" '
         /^## Facts/ {in_section=1; next}
@@ -112,7 +122,7 @@ fi
 # silent when every workspace is referenced. Folder name matched as a path token (word
 # boundaries) to avoid colliding with prose mentions.
 layout=""
-if [[ -f "${cwd}/CLAUDE.md" ]]; then
+if [[ "${mode}" != facts && -f "${cwd}/CLAUDE.md" ]]; then
     while IFS= read -r agent_file; do
         ws_name="$(basename "$(dirname "${agent_file}")")"
         # Escape regex metacharacters: "Verificator 2.0" must not match "Verificator 2x0", "a(b" must not crash grep.
@@ -124,7 +134,8 @@ if [[ -f "${cwd}/CLAUDE.md" ]]; then
 fi
 
 # If nothing collected (Learnings, Ledger, or layout drift), exit silently.
-if [[ -z "${output}" && -z "${facts}" && -z "${ledger}" && -z "${layout}" ]]; then
+# (rules mode always speaks: the correction prompt below is what makes the first rule.)
+if [[ "${mode}" != rules && -z "${output}" && -z "${facts}" && -z "${ledger}" && -z "${layout}" ]]; then
     exit 0
 fi
 
@@ -135,7 +146,8 @@ fi
 # until the whole payload fits, and the trim is stated in the payload itself.
 MAX_CHARS=9000   # leaves room for the trim note under the 10,000 cap
 # The moment a rule is cheapest to capture is the correction itself: the session has the whole context, the scribe only a trimmed transcript.
-context=$'# When the owner corrects you\n\nIf the owner corrects HOW you work (not a one-off fix of content), ask right then with AskUserQuestion whether to make it a rule. On yes, append `- ALWAYS/NEVER [action] ([why]) (owner YYYY-MM-DD: « their words »)` under `## Active Learnings` of that workspace LEARNINGS.md (the root LEARNINGS.md when the project has no workspace). Ask once per correction, never for a rule already listed below.\n\n'
+context=""
+[[ "${mode}" != facts ]] && context=$'# When the owner corrects you\n\nIf the owner corrects HOW you work (not a one-off fix of content), ask right then with AskUserQuestion whether to make it a rule. On yes, append `- ALWAYS/NEVER [action] ([why]) (owner YYYY-MM-DD: « their words »)` under `## Active Learnings` of that workspace LEARNINGS.md (the root LEARNINGS.md when the project has no workspace). Ask once per correction, never for a rule already listed below.\n\n'
 if [[ -n "${output}" ]]; then
     context+=$'# Workspace Learnings\n\nDurable rules scoped per workspace. Apply every ALWAYS/NEVER as a binding constraint when working in that workspace.\n'"${output}"$'\n'
 fi

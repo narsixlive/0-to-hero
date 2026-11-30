@@ -5,6 +5,10 @@
      changes for them and why, in everyday words (no file names, no technical terms).
      Each new entry also bumps KIT_VERSION in core/hooks/inject-journal.sh to the same date. -->
 
+## 2026-11-30
+- At the start of a session, Claude now always sees where each part of your project stands, and all your project facts: before, on busy projects, some of it was silently left out.
+- Claude's memory now reads the end of long answers and helper reports too, where the conclusions are, not only their start.
+
 ## 2026-11-24
 - Claude's memory of your sessions now costs about half as much, and it no longer forgets the start of a long session: every step is kept.
 - After you clear the conversation, the new one waits a few seconds so it knows what you just did.

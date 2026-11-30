@@ -7,12 +7,12 @@
 #      Before that, after /clear, waits (≤ 60 s) for the scribe to read the old session's end (scribe-trigger.js --settle).
 #   3. The 3 newest blocks of JOURNAL.md (one block per session, written by the scribe: In short, Next, the 6 newest
 #      did lines), then one index line per older block (the 15 next: date + In short or first summary line), and the
-#      project's 30 newest notes (typed dated lines).
+#      project's 12 newest notes (typed dated lines, at most 4 per session).
 #   4. Each workspace's CONTEXT.md ## Current state (the scribe's per-session blocks).
 #   5. One JSON additionalContext, bounded to 9 000 chars BEFORE emission (Claude Code replaces a hook output over
 #      10 000 chars with a file path + 2k preview the model never reads). Whole entries are dropped, never cut mid-line:
-#      the oldest index lines first, then Current state (it is re-read on entering a workspace), then the oldest
-#      notes, then the oldest journal blocks.
+#      the oldest index lines first, then the oldest notes, then Current state (it is re-read on entering a workspace),
+#      then the oldest journal blocks.
 #
 # Registered globally (~/.claude/settings.json SessionStart): silent for non-Durcir projects. A second hook on purpose:
 # each hook output has its own 10k cap, so history never competes with rules and facts for the same budget.
@@ -28,7 +28,7 @@ done
 # 0. Kit updates: the repo's UPDATES.md is fetched in the background at most once a day (never delays the start) into
 #    ~/.claude/kit-updates/; entries newer than KIT_VERSION (the kit this hook was installed from) are told to the user,
 #    at most once a day. ZERO_TO_HERO_NO_UPDATE_CHECK=1 turns the fetch off.
-KIT_VERSION=2026-11-24   # = the newest UPDATES.md entry (kit-updates.check.js asserts it)
+KIT_VERSION=2026-11-30   # = the newest UPDATES.md entry (kit-updates.check.js asserts it)
 KIT_URL=${ZERO_TO_HERO_UPDATES_URL:-https://raw.githubusercontent.com/narsixlive/0-to-hero/master/UPDATES.md}
 upd_dir="${HOME}/.claude/kit-updates"
 kit=""
@@ -60,7 +60,8 @@ BLOCK_DID=${JOURNAL_BLOCK_DID:-6}        # newest did lines shown per block (In 
 STATE_CAP=${JOURNAL_STATE_CAP:-500}      # chars per workspace Current state (whole lines)
 INDEX=${JOURNAL_INDEX:-15}               # older blocks listed as one index line each (0 = none)
 INDEX_CAP=${JOURNAL_INDEX_CAP:-160}      # chars of summary per index line
-NOTES=${JOURNAL_NOTES:-30}               # newest notes of the project, all sessions together (0 = none)
+NOTES=${JOURNAL_NOTES:-12}               # newest notes of the project, all sessions together (0 = none)
+NOTES_PER=${JOURNAL_NOTES_PER:-4}        # max notes per session block (30 notes of one session ate the Current state)
 NOTE_CAP=${JOURNAL_NOTE_CAP:-170}       # chars per note line
 
 # Clip a text to N chars on whole lines.
@@ -162,8 +163,10 @@ fi
 #     summaries above say what was done, the notes say what was learned. Evidence ids are dropped (the file keeps them).
 notes=""
 if [[ -f "${journal}" && "${NOTES}" -gt 0 ]]; then
-    notes="$(awk -v m="${NOTES}" -v cap="${NOTE_CAP}" '
+    notes="$(awk -v m="${NOTES}" -v per="${NOTES_PER}" -v cap="${NOTE_CAP}" '
+        /^### / { inblk = 0 }
         /^- [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] — / {
+            if (++inblk > per) next
             if (++k > m) exit
             line = $0
             if (!sub(/ \[[^]]*\] why: /, " — why: ", line)) sub(/ \[[^]]*\]$/, "", line)
@@ -201,20 +204,20 @@ build() {
     printf '%s' "${out}"
 }
 context="$(build)"
-# Over the cap: drop the oldest index lines first (the notes cover the same ground at a finer grain), then the workspace
-# states, then the oldest notes, then the oldest journal block, until it fits.
+# Over the cap: drop the oldest index lines first (the notes cover the same ground at a finer grain), then the oldest
+# notes, then the workspace states, then the oldest journal block, until it fits.
 while [[ ${#context} -gt ${MAX_CHARS} && -n "${index}" ]]; do
     index="$(printf '%s\n' "${index}" | sed '$d')"
+    context="$(build)"
+done
+while [[ ${#context} -gt ${MAX_CHARS} && -n "${notes}" ]]; do
+    notes="$(printf '%s\n' "${notes}" | sed '$d')"
     context="$(build)"
 done
 if [[ ${#context} -gt ${MAX_CHARS} ]]; then
     state=""
     context="$(build)"
 fi
-while [[ ${#context} -gt ${MAX_CHARS} && -n "${notes}" ]]; do
-    notes="$(printf '%s\n' "${notes}" | sed '$d')"
-    context="$(build)"
-done
 while [[ ${#context} -gt ${MAX_CHARS} && -n "${blocks}" ]]; do
     blocks="$(printf '%s\n' "${blocks}" | awk '/^### /{n++} {l[NR]=$0; e[NR]=n} END{for(i=1;i<=NR;i++) if(e[i]<n) print l[i]}')"
     context="$(build)"
