@@ -515,3 +515,40 @@ inferred from a tool result is unchanged: it still queues in `## Proposals` and 
 type for bugs really fixed was measured and dropped (1 wrong label in 84).
 
 **Rollback.** Remove the `owner said:` branch in `applyFactKV` (`scribe-writer.js`); owner facts queue again.
+
+## 2026-12-08 — Memory that stays bounded: budgets at write time, workspace rules on entry
+
+A 12-week replay of the owner's 23 memory projects on copies (growth at the last 4 weeks' pace) showed the
+session-start payloads running over Claude Code's 10k-per-hook cap from week 2 on the busiest projects: rules
+of 4 of 6 workspaces cut on one, 36 of 59 rules on another, 44 of 65 Facts on a third. 43 of the last 55
+Active rules came from the in-session correction path, which had no cap, and no Active rule was ever retired.
+Single measures failed alone in the replay: loading rules lazily (one workspace still reached 14.8k), a rule
+count cap (a 6-workspace project still sat at 9.1k eagerly), clipping Facts lines (keys grow too).
+
+**Decision.** (1) A character budget per workspace `## Active Learnings` (3,000) and for `## Facts` (4,500),
+counted on what is injected (provenance ids stripped), checked by one admission function for the three
+writers: the scribe, the session's own correction and `/memorise` (both through `scribe-writer.js --add-rule /
+--add-fact`, no hand edit). Over budget the new entry waits whole in `## Waiting rules` / `## Waiting facts`,
+not injected, never expired; nothing is evicted by age (an old critical NEVER must not lose to a recent minor
+rule). (2) The session start carries one index line per workspace; `workspace-inject.js` (PreToolUse) injects a
+workspace's rules, Current state and AGENT.md role just before the first Read/Edit/Write there, once per session,
+subagent and compaction (`--reset` on SessionStart `compact`). Over its 9k, whole parts only, named on the first
+line: older state, then secondary AGENT.md sections, then the newest state, then Role/Rules/Limits; a rule last.
+(3) The inbox counts saturation (a section at 80 %, a waiting entry, a delta set aside) and `/memorise`
+consolidates the saturated section: exact duplicates archived automatically, every merge / retirement / Fact
+moved out asked to the owner, archived first with `superseded by …`. The inbox asks again after 20 min when the
+turn skipped it, and only when the pressure changed once the owner reviewed it. `/memorise` holds a lock the
+scribe respects. (4) A delta that fails 3 applies goes to `failed.jsonl` (replayed by `/memorise`) instead of
+being dropped; the catch-up relaunches orphan `.processing` queues; a dated line misfiled in Facts moves to the
+Ledger; `file-memory.js` gets a 20k session budget.
+
+**Measured** (replay on copies, kit hooks, growth written through the admission check): every session-start
+output and every workspace injection under 10k at 12 and 52 weeks, 0 rule or fact missing from its injection
+without a pointer, 0 entry lost on disk (the excess waits for `/memorise`).
+
+**Not done.** Native `.claude/rules/` with `paths:` (would move every project's files); retirement by age or
+non-use; embeddings or a nightly model pass. A task that touches a workspace only through Bash sees its index
+line, not its rules: the line says to read them.
+
+**Rollback.** Unregister `workspace-inject.js` (the session start then carries every workspace's rules again);
+`MEMORY_RULES_BUDGET` / `MEMORY_FACTS_BUDGET` set high turn the budgets off; waiting lines can be moved back by hand.

@@ -27,6 +27,7 @@ const MEMORY_FILE = /(^|\/)(JOURNAL|DECISIONS|LEARNINGS|CONTEXT)\.md$/i;   // th
 const SKIP_PATH = /\/(temp|tmp)\/|\/handovers\/|\/_private\//i;            // scratch files, handovers, secrets
 const FILES_CAP = 60;                                                      // paths kept on one Files line
 const CAP = Number(process.env.FILE_MEMORY_CAP || 2500);                   // chars injected per file
+const SESSION_CAP = Number(process.env.FILE_MEMORY_SESSION_CAP || 20000);  // chars per session (and per subagent), all files
 const MAX_BLOCKS = 5;                                                      // journal blocks per file, newest first
 const MAX_LINES = 6;                                                       // Facts / Ledger / rule lines per file
 const LINE_CAP = 320;                                                      // chars per injected line
@@ -216,10 +217,18 @@ function hook(raw) {
   if (MEMORY_FILE.test(shown) || SKIP_PATH.test(shown)) return null;
   const sf = seenFile(j.session_id || 'nosession', j.agent_id);
   const k = keyOf(abs);
-  if (readOr(sf).split('\n').includes(k)) return null;
+  const seen = readOr(sf).split('\n');
+  if (seen.includes(k) || seen.includes('#full')) return null;
   fs.appendFileSync(sf, k + '\n');   // marked before the lookup: a lookup that throws is not retried on every call
-  const text = render(roots, abs);
-  return text ? { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: text } } : null;
+  let text = render(roots, abs);
+  if (!text) return null;
+  // Session budget: `#chars N` lines in the same list. Past it, one short note, then silence for the session.
+  const used = seen.reduce((a, l) => a + (Number((l.match(/^#chars (\d+)$/) || [])[1]) || 0), 0);
+  if (used + text.length > SESSION_CAP) {
+    fs.appendFileSync(sf, '#full\n');
+    text = `# File memory: this session used its ${SESSION_CAP}-char budget for file histories; none injected from here on. For a file's past, Grep its name in JOURNAL.md.\n`;
+  } else fs.appendFileSync(sf, `#chars ${text.length}\n`);
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: text } };
 }
 
 // ---------- backfill ----------

@@ -4,7 +4,9 @@
 # What it does:
 #   1. Finds the project root: nearest folder at or above CLAUDE_PROJECT_DIR holding CLAUDE.md + DECISIONS.md.
 #   2. Finds LEARNINGS.md and CONTEXT.md at the root (light project) and in workspace folders (depth 1).
-#   3. Extracts each file's `## Active Learnings` section (legacy `## Learnings` too).
+#   3. Extracts each file's `## Active Learnings` section (legacy `## Learnings` too), provenance ids stripped. Once
+#      workspace-inject.js is registered, a workspace (folder with AGENT.md) gets one index line instead (rule count,
+#      chars against its budget, rules waiting for room): its rules come when the session enters it.
 #      LEARNINGS.md is the current home (Durcir stack); CONTEXT.md is still scanned for
 #      backward compatibility with projects not yet migrated. Same extractor for both,
 #      so refreshing this hook never breaks an un-migrated project.
@@ -39,6 +41,16 @@ if [[ "${1:-}" == "--facts" ]]; then
 elif grep -qsF 'inject-learnings.sh --facts' "${HOME}/.claude/settings.json" "${cwd}/.claude/settings.json" "${cwd}/.claude/settings.local.json"; then
     mode=rules
 fi
+# Workspace rules load on entry once workspace-inject.js is registered (it injects a workspace's rules, state and role
+# before the first Read/Edit/Write there): SessionStart then carries one index line per workspace. Without it (a kit
+# install that has not registered it yet), every workspace's rules are injected here as before.
+lazy=0
+if [[ "${mode}" != facts ]] && grep -qsF 'workspace-inject.js' "${HOME}/.claude/settings.json" "${cwd}/.claude/settings.json" "${cwd}/.claude/settings.local.json"; then
+    lazy=1
+fi
+RULES_BUDGET=${MEMORY_RULES_BUDGET:-3000}   # same default as scribe-writer.js (the writer enforces it, the index shows it)
+native_root="$(cygpath -m "${cwd}" 2>/dev/null || printf '%s' "${cwd}")"
+declare -A ws_rules=() ws_chars=() ws_wait=()
 
 # Collect Learnings per workspace.
 output=""
@@ -59,17 +71,40 @@ output=""
     learnings="$(awk '
         /^## Active Learnings[[:space:]]*$/ {in_section=1; legacy=0; count=0; next}
         /^## Learnings[[:space:]]*$/        {in_section=1; legacy=1; count=0; next}
-        /^## / && in_section {in_section=0}
+        /^## Waiting rules/ {in_section=0; waiting=1; next}
+        /^## / {in_section=0; waiting=0}
+        waiting && /^- / {w++}
         in_section && /^-[[:space:]]/ {
+            gsub(/ \[(toolu_|owner )[^]]*\]/, "")   # provenance ids: kept in the file, not injected, not counted in the budget
             if (legacy) { count++; if (count <= 5) print }
             else print
         }
+        END { print "@@W " w+0 }   # rules waiting for room (over budget): counted for the index, never injected
     ' "${mem_file}")"
+    wt="${learnings##*@@W }"
+    if [[ "${learnings}" == *$'\n'* ]]; then learnings="${learnings%$'\n'*}"; else learnings=""; fi
 
-    if [[ -n "${learnings}" ]]; then
+    if [[ ${lazy} == 1 && "${workspace_dir}" != "${cwd}" && -f "${workspace_dir}/AGENT.md" ]]; then
+        # Index only: count the rules (and the chars the budget counts), and the rules waiting for room. No subprocess.
+        nl="${learnings//[!$'\n']/}"; n=0; [[ -n "${learnings}" ]] && n=$(( ${#nl} + 1 ))
+        ws_rules[${workspace_name}]=$(( ${ws_rules[${workspace_name}]:-0} + n ))
+        ws_chars[${workspace_name}]=$(( ${ws_chars[${workspace_name}]:-0} + ${#learnings} ))
+        ws_wait[${workspace_name}]=$(( ${ws_wait[${workspace_name}]:-0} + wt ))
+    elif [[ -n "${learnings}" ]]; then
         output+=$'\n### '"${workspace_name}"$'\n'"${learnings}"$'\n'
     fi
 done < <(find "${cwd}" -maxdepth 2 \( -name "LEARNINGS.md" -o -name "CONTEXT.md" \) -type f -not -path "*/node_modules/*" -not -path "*/.git/*" | sort)
+
+index=""
+while IFS= read -r ws; do
+    [[ -z "${ws}" ]] && continue
+    n=${ws_rules[${ws}]}; c=${ws_chars[${ws}]}; wt=${ws_wait[${ws}]}
+    [[ ${n} -eq 0 && ${wt} -eq 0 ]] && continue
+    line="- \`${ws}/\`: ${n} rule(s), ${c} of ${RULES_BUDGET} chars"
+    [[ ${c} -gt ${RULES_BUDGET} ]] && line+=" (over budget: /memorise will offer to merge or retire)"
+    [[ ${wt} -gt 0 ]] && line+=", ${wt} more waiting for room (not injected)"
+    index+="${line}"$'\n'
+done < <(printf '%s\n' "${!ws_rules[@]}" | sort)
 
 # Collect facts-of-record Ledger from the project root DECISIONS.md.
 # Same contract as Learnings: only "- " lines inside the "## Ledger" section,
@@ -147,9 +182,12 @@ fi
 MAX_CHARS=9000   # leaves room for the trim note under the 10,000 cap
 # The moment a rule is cheapest to capture is the correction itself: the session has the whole context, the scribe only a trimmed transcript.
 context=""
-[[ "${mode}" != facts ]] && context=$'# When the owner corrects you\n\nIf the owner corrects HOW you work (not a one-off fix of content), ask right then with AskUserQuestion whether to make it a rule. On yes, append `- ALWAYS/NEVER [action] ([why]) (owner YYYY-MM-DD: « their words »)` under `## Active Learnings` of that workspace LEARNINGS.md (the root LEARNINGS.md when the project has no workspace). Ask once per correction, never for a rule already listed below.\n\n'
+[[ "${mode}" != facts ]] && context=$'# When the owner corrects you\n\nIf the owner corrects HOW you work (not a one-off fix of content), ask right then with AskUserQuestion whether to make it a rule. On yes, record it with `node ~/.claude/hooks/scribe/scribe-writer.js --add-rule "'"${native_root}"$'" <workspace> "- ALWAYS/NEVER [action] ([why]) (owner YYYY-MM-DD: « their words »)"` (workspace = the folder the correction is about, `.` when the project has no workspace; the line can also come on stdin). It writes under `## Active Learnings` of that LEARNINGS.md or, when the workspace is over its rule budget, keeps the rule whole under `## Waiting rules`, not injected until /memorise makes room: then tell the owner in one line. Never edit `## Active Learnings` by hand. Ask once per correction; the command refuses a rule already there.\n\n'
 if [[ -n "${output}" ]]; then
     context+=$'# Workspace Learnings\n\nDurable rules scoped per workspace. Apply every ALWAYS/NEVER as a binding constraint when working in that workspace.\n'"${output}"$'\n'
+fi
+if [[ -n "${index}" ]]; then
+    context+=$'# Workspace rules (loaded on entry)\n\nEach workspace\'s Active rules, Current state and AGENT.md role are injected just before the first Read, Edit or Write of a file in it, and bind every change there. Working in a workspace without touching its files through those tools (Bash only, a subagent brief): Read <ws>/AGENT.md and <ws>/LEARNINGS.md ## Active Learnings first.\n'"${index}"$'\n'
 fi
 if [[ -n "${facts}" ]]; then
     context+=$'# Facts (current)\n\nThe project as it stands: one line per key, current ground truth until the key is updated. Full history and the why in DECISIONS.md.\n'"${facts}"$'\n\n'
@@ -181,8 +219,17 @@ if [[ -n "${layout}" ]]; then
 fi
 # Final guard on the WHOLE payload (durcir-v2): Learnings + Facts alone can exceed the cap with perfectly valid data
 # (40 keys × 200 chars). Over the cap, the payload is cut and the cut is the FIRST line, never a silent partial view.
+# Whole lines only: lines are dropped from the end, and the first line says how many and from which sections.
 if [[ ${#context} -gt 9800 ]]; then
-    context=$'# ⚠ Memory payload over the 10k-char hook cap ('"${#context}"$' chars): truncated below. Read LEARNINGS.md ## Active Learnings and DECISIONS.md ## Facts directly before relying on them.\n\n'"${context:0:9500}"
+    size=${#context}
+    kept="$(printf '%s\n' "${context}" | awk -v cap=9300 '
+        /^# / { sec = substr($0, 3) }
+        !full && total + length($0) + 1 <= cap { total += length($0) + 1; print; next }
+        { full = 1; if (/^- /) { n++; if (!(sec in seen)) { seen[sec] = 1; list = list (list == "" ? "" : ", ") sec } } }
+        END { print "@@" n+0 "@@" list }')"
+    meta="${kept##*$'\n'}"; kept="${kept%$'\n'*}"
+    meta="${meta#@@}"; dropped="${meta%%@@*}"; sections="${meta#*@@}"
+    context=$'# ⚠ Memory payload over the 10k-char hook cap ('"${size}"$' chars): '"${dropped}"$' line(s) not injected, from: '"${sections}"$'. Read them in LEARNINGS.md ## Active Learnings / DECISIONS.md ## Facts and ## Ledger before relying on them.\n\n'"${kept}"
 fi
 
 # Emit JSON per Claude Code hook schema.

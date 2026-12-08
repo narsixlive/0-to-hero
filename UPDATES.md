@@ -5,6 +5,10 @@
      changes for them and why, in everyday words (no file names, no technical terms).
      Each new entry also bumps KIT_VERSION in core/hooks/inject-journal.sh to the same date. -->
 
+## 2026-12-08
+- Claude's memory now stays the same size as your projects grow: when a part is full, a new rule or fact waits on the side instead of pushing older ones out, and Claude offers to merge or tidy, always asking you first.
+- Each part of your project now gives Claude its rules and where it stands right when Claude starts working there, not all at once at the start: nothing gets cut off any more on big projects.
+
 ## 2026-11-30
 - At the start of a session, Claude now always sees where each part of your project stands, and all your project facts: before, on busy projects, some of it was silently left out.
 - Claude's memory now reads the end of long answers and helper reports too, where the conclusions are, not only their start.

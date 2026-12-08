@@ -3,10 +3,11 @@
 <!-- Workspace rule register (Durcir lifecycle). Kept separate from CONTEXT.md so the
      situational context stays pure and the rule lifecycle has its own surface.
      Two levels: L1 Active (here, injected) → L3 root CLAUDE.md `## Gotchas` (cross-workspace doctrine, via /gotcha).
-     Only `## Active Learnings` is auto-injected at SessionStart. -->
+     Only `## Active Learnings` is injected: before the session's first Read/Edit/Write in this workspace (workspace-inject.js),
+     or at SessionStart when that hook is not registered. -->
 
 ## Active Learnings
-<!-- Workspace rules, injected every session. Keep lean (~5). -->
+<!-- Workspace rules, injected. Budget 3,000 chars (MEMORY_RULES_BUDGET), ids not counted: over it a new rule waits whole under ## Waiting rules until /memorise makes room. Written through `scribe-writer.js --add-rule`, never by hand. -->
 <!-- Format: `- ALWAYS/NEVER [action] ([why]) (since YYYY-MM-DD) [evidence ids]` — no counter: repetition is not authority. -->
 <!-- Written only by the owner (/memorise) or by the scribe when it quotes the owner's own correction in session. -->
 <!-- Cross-workspace or high-criticality (security, personal data, money, legal) → /gotcha into root CLAUDE.md `## Gotchas`, then REMOVE it from here. -->

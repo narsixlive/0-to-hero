@@ -10,8 +10,13 @@
 //   <ws>/LEARNINGS.md ## Candidates           (append; NOT injected; no counter: evidence ids accumulate) — or ## Active Learnings
 //                                              when the owner's own correction is quoted (owner_correction)
 //   expire(): candidates untouched 30 days → ## Archived Learnings (expired); proposals 60 days → ## Proposals archive;
-//             a line already tagged (declined …)/(done …) and a leftover [log] proposal are moved to the archive too.
-// Never: AGENT.md, CLAUDE.md, ## Thread, ## Ledger, anything under _private/. Atomic: temp file + rename.
+//             a line already tagged (declined …)/(done …) and a leftover [log] proposal are moved to the archive too;
+//             an exact duplicate Active rule or Facts line → its archive; a dated Ledger-style line found in ## Facts
+//             → top of ## Ledger (the only write to the Ledger: moving a misfiled line); a waiting entry that now fits → up.
+// Budgets (RULES_BUDGET per workspace, FACTS_BUDGET): one admission check for the three writers (this scribe, the
+// session's own correction and /memorise, both through the CLI at the bottom). Over budget the entry waits whole in
+// `## Waiting rules` / `## Waiting facts` (not injected, never expired); nothing is dropped, nothing evicted by age.
+// Never: AGENT.md, CLAUDE.md, ## Thread, anything under _private/. Atomic: temp file + rename.
 //
 // Run `node scribe-writer.js --selftest` for the one runnable check.
 
@@ -71,6 +76,22 @@ function similar(a, b) {
   let n = 0; for (const w of A) if (B.has(w)) n++;
   return n / Math.min(A.size, B.size) >= 0.6;
 }
+
+// Budgets, in characters of what reaches the session: provenance ids (`[toolu_…]`, `[owner …]`) stay on disk, are
+// stripped at injection and not counted. Sized from the 2026-12-08 measurements: one workspace = role (AGENT.md) +
+// rules + Current state under one 10k hook output; Facts + 5 Ledger lines under another.
+const RULES_BUDGET = Number(process.env.MEMORY_RULES_BUDGET || 3000);   // per workspace ## Active Learnings (≈ 11 rules)
+const FACTS_BUDGET = Number(process.env.MEMORY_FACTS_BUDGET || 4500);   // ## Facts (current)
+const SATURATION = 0.8;                                                  // from here the inbox asks for a consolidation
+const injectedForm = l => String(l).replace(/ \[(?:toolu_|owner )[^\]]*\]/g, '');
+const bulletsOf = (text, heading) => (sectionBody(text, heading) || '').split('\n').filter(l => l.startsWith('- '));
+const charsOf = lines => lines.map(injectedForm).join('\n').length;
+const WAIT_RULES = 'Waiting rules', WAIT_FACTS = 'Waiting facts';
+const WAIT_RULES_HEADER = '## Waiting rules (over budget)\n<!-- Rules the owner approved that did not fit this workspace\'s rule budget: kept whole, NOT injected, never expired. /memorise makes room (merge, retire); a rule moves up to Active as soon as it fits. -->\n\n';
+const WAIT_FACTS_HEADER = '## Waiting facts (over budget)\n<!-- Facts that did not fit the Facts budget: kept whole, NOT injected, never expired. /memorise makes room; a line moves up to ## Facts as soon as it fits. -->\n\n';
+const ARCHIVED_HEADER = '## Archived Learnings\n<!-- demoted / non-recurrent rules — kept, not injected -->\n';
+// Same rule written twice: equal once provenance (ids, owner quote, dates) is set aside.
+const ruleCore = l => normFact(injectedForm(l).replace(/ \(owner \d{4}-\d{2}-\d{2}: «[^»]*»\)/g, '').replace(/ \((?:since |last seen )?\d{4}-\d{2}-\d{2}\)/g, ''));
 
 const STATE_KEEP_DAYS = 7;
 const daysAgo = d => Math.floor((Date.now() - Date.parse(d)) / 86400000);
@@ -176,12 +197,65 @@ function appendTo(text, heading, line) {
   lines.splice(i, 0, line);
   return replaceSection(text, heading, lines.join('\n'));
 }
+// Section `heading` created with `header` right before the first anchor found, else at the end of the file.
+function ensureAt(text, heading, header, anchors) {
+  if (sectionBody(text, heading) !== null) return text;
+  for (const re of anchors) if (re.test(text)) return text.replace(re, m => header + m);
+  return text.replace(/\s*$/, '') + '\n\n' + header;
+}
+// Remove the first line equal to `line` from a section.
+function removeFrom(text, heading, line) {
+  const lines = sectionBody(text, heading).split('\n');
+  const i = lines.indexOf(line); if (i >= 0) lines.splice(i, 1);
+  return replaceSection(text, heading, lines.join('\n'));
+}
+// Insert lines at the top of a section's entries (after its comments), e.g. the newest-first Ledger.
+function prependTo(text, heading, add) {
+  const lines = sectionBody(text, heading).split('\n');
+  let i = lines.findIndex(l => l.startsWith('- ')); if (i < 0) { i = lines.length; while (i > 0 && !lines[i - 1].trim()) i--; }
+  lines.splice(i, 0, ...add);
+  return replaceSection(text, heading, lines.join('\n'));
+}
+
+// The admission check, shared by every writer of an Active rule. Returns { text, where: 'active' | 'waiting' }.
+function placeRule(text, line) {
+  if (sectionBody(text, 'Active Learnings') === null) return { text: null };
+  if (charsOf([...bulletsOf(text, 'Active Learnings'), line]) <= RULES_BUDGET) return { text: appendTo(text, 'Active Learnings', line), where: 'active' };
+  text = ensureAt(text, WAIT_RULES, WAIT_RULES_HEADER, [/^## Candidates/m, /^## Archived Learnings/m]);
+  return { text: appendTo(text, WAIT_RULES, line), where: 'waiting' };
+}
+// The admission check of a Facts line `- **Key**: value (since date)`, upserted by key. A replacement no longer than the
+// line it replaces always fits; else the whole section must stay under FACTS_BUDGET. Over: the line waits in
+// ## Waiting facts (one per key, the newest wins) and the current line, if any, says a newer value waits.
+// Returns { text, where: 'facts' | 'waiting', old } (old = the previous value, null for a new key).
+const factKey = l => normKey((String(l).match(/^- \*\*([^*]+)\*\*:/) || [])[1]);
+const factValue = l => (String(l).replace(DISPUTE, '').match(/^- \*\*[^*]+\*\*: (.*?)(?: \(since \d{4}-\d{2}-\d{2}\))?$/) || [, ''])[1].trim();
+const WAIT_MARK = ' ⚠ newer value waiting (over budget)';
+function placeFact(text, line) {
+  text = ensureSection(text, 'Facts', FACTS_HEADER, /^## Ledger/m);
+  if (!text) return { text: null };
+  const key = factKey(line);
+  const lines = sectionBody(text, 'Facts').split('\n');
+  const idx = lines.findIndex(l => l.startsWith('- ') && factKey(l) === key);
+  const old = idx >= 0 ? factValue(lines[idx]) : null;
+  const facts = lines.filter(l => l.startsWith('- '));
+  const after = idx >= 0 ? facts.map(l => (l === lines[idx] ? line : l)) : [...facts, line];
+  const fits = charsOf(after) <= FACTS_BUDGET || (idx >= 0 && line.length <= lines[idx].replace(DISPUTE, '').length);
+  const dropWaiting = t => (sectionBody(t, WAIT_FACTS) === null ? t : replaceSection(t, WAIT_FACTS, sectionBody(t, WAIT_FACTS).split('\n').filter(l => !(l.startsWith('- ') && factKey(l) === key)).join('\n')));
+  if (fits) {
+    if (idx >= 0) { lines[idx] = line; text = replaceSection(text, 'Facts', lines.join('\n')); } else text = appendTo(text, 'Facts', line);
+    return { text: dropWaiting(text), where: 'facts', old };
+  }
+  if (idx >= 0 && !lines[idx].endsWith(WAIT_MARK)) { lines[idx] = lines[idx].replace(DISPUTE, '') + WAIT_MARK; text = replaceSection(text, 'Facts', lines.join('\n')); }
+  text = ensureAt(dropWaiting(text), WAIT_FACTS, WAIT_FACTS_HEADER, [/^## Proposals(?! archive)/m, /^## Ledger/m]);
+  return { text: appendTo(text, WAIT_FACTS, line), where: 'waiting', old };
+}
 
 // Facts are never overwritten by the scribe (Mem0 v3 lesson: automatic UPDATE by a small extractor fails silently, and
 // Facts are injected everywhere). A changed value on an EXISTING key: the line gets a `⚠ disputed → new (date)` suffix
 // (so every session sees the doubt and both values) and a proposal is queued; the owner settles it in /memorise.
 // A new key proven by a tool is a proposal only; an owner-quoted fact is written (applyOwnerFact, below).
-const DISPUTE = /\s*⚠ disputed → .*$/;
+const DISPUTE = /\s*⚠ (?:disputed → |newer value waiting).*$/;   // either suffix: the line's own value is before it
 function applyFactKV(root, f) {
   if (!f.key || !f.value || !f.evidence || !/^\d{4}-\d{2}-\d{2}$/.test(f.date || '')) return null;
   const key = String(f.key).replace(/[*\n:]/g, '').trim(), value = clip(String(f.value).replace(/\n/g, ' ').trim(), MAX_FACT);
@@ -214,23 +288,19 @@ function applyFactKV(root, f) {
 function applyOwnerFact(file, text, key, value, f) {
   const content = `**${key}**: ${value} (${f.date})`;
   if (declinedBefore(text, 'fact', content)) return null;
-  text = ensureSection(text, 'Facts', FACTS_HEADER, /^## Ledger/m);
-  if (!text) return 'fact error: no ## Ledger in DECISIONS.md to anchor ## Facts';
-  const lines = sectionBody(text, 'Facts').split('\n');
-  const idx = lines.findIndex(l => normKey((l.match(/^- \*\*([^*]+)\*\*:/) || [])[1]) === normKey(key));
   const line = `- **${key}**: ${value} (since ${f.date})`;
-  let old = null;
-  if (idx >= 0) {
-    old = (lines[idx].replace(DISPUTE, '').match(/^- \*\*[^*]+\*\*: (.*?)(?: \(since \d{4}-\d{2}-\d{2}\))?$/) || [, ''])[1].trim();
-    if (old === value) return null;
-    lines[idx] = line;
-    text = replaceSection(text, 'Facts', lines.join('\n'));
-  } else text = appendTo(text, 'Facts', line);
+  const cur = bulletsOf(text, 'Facts').find(l => factKey(l) === normKey(key));
+  if (cur && factValue(cur) === value) return null;
+  if (bulletsOf(text, WAIT_FACTS).some(l => factKey(l) === normKey(key) && factValue(l) === value)) return null;   // already waiting
+  const r = placeFact(text, line);
+  if (!r.text) return 'fact error: no ## Ledger in DECISIONS.md to anchor ## Facts';
+  text = r.text;
   if (sectionBody(text, 'Proposals archive') === null) text = /^## ADR archive/m.test(text) ? text.replace(/^## ADR archive/m, ARCHIVE_HEADER + '## ADR archive') : text.replace(/\s*$/, '') + '\n\n' + ARCHIVE_HEADER;
   const ev = clip(String(f.evidence).replace(/[\[\]\n]/g, ' ').trim(), 120);
-  text = appendTo(text, 'Proposals archive', `- [fact] ${content} [${ev}] (written ${today()}: owner quote; ${old === null ? 'new key' : `was: ${clip(old, 120)}`})`);
+  const was = r.old === null ? 'new key' : `was: ${clip(r.old, 120)}`;
+  text = appendTo(text, 'Proposals archive', `- [fact] ${content} [${ev}] (${r.where === 'facts' ? `written ${today()}: owner quote; ${was}` : `waiting ${today()}: owner quote, over the Facts budget; ${was}`})`);
   atomicWrite(file, text);
-  return `fact written (owner quote): ${key}`;
+  return r.where === 'facts' ? `fact written (owner quote): ${key}` : `fact WAITING (over budget): ${key}`;
 }
 // Same content already settled by the owner in /memorise (whatever the day it is seen again).
 const propHead = l => l.slice(0, l.indexOf(' [', 9) > 0 ? l.indexOf(' [', 9) : undefined).replace(/^- \[\w+\] /, '');
@@ -287,22 +357,43 @@ function expire(root, wss = []) {
     const file = path.join(root, ws, 'LEARNINGS.md');
     if (!fs.existsSync(file)) continue;
     let text = readText(file);
-    const cand = sectionBody(text, 'Candidates'); if (cand === null) continue;
-    const items = cand.split('\n').filter(l => l.startsWith('- '));
+    const start = text;
+    const archive = l => { if (sectionBody(text, 'Archived Learnings') === null) text = text.replace(/\s*$/, '') + '\n\n' + ARCHIVED_HEADER; text = appendTo(text, 'Archived Learnings', l); };
+    const cand = sectionBody(text, 'Candidates');
+    const items = cand === null ? [] : cand.split('\n').filter(l => l.startsWith('- '));
     const settled = items.filter(l => SETTLED.test(l));
     const stale = items.filter(l => !SETTLED.test(l) && lineDate(l) && daysAgo(lineDate(l)) >= CANDIDATE_DAYS);
-    if (!settled.length && !stale.length) continue;
-    text = replaceSection(text, 'Candidates', cand.split('\n').filter(l => !settled.includes(l) && !stale.includes(l)).join('\n'));
-    if (sectionBody(text, 'Archived Learnings') === null) text = text.replace(/\s*$/, '') + '\n\n## Archived Learnings\n<!-- demoted / non-recurrent rules — kept, not injected -->\n';
-    for (const l of settled) text = appendTo(text, 'Archived Learnings', l);
-    for (const l of stale) text = appendTo(text, 'Archived Learnings', `${l} (expired ${today()})`);
-    atomicWrite(file, text);
-    if (settled.length) done.push(`${ws} ${settled.length} settled candidate(s) archived`);
-    if (stale.length) done.push(`${ws} ${stale.length} candidate(s) expired`);
+    if (settled.length || stale.length) {
+      text = replaceSection(text, 'Candidates', cand.split('\n').filter(l => !settled.includes(l) && !stale.includes(l)).join('\n'));
+      for (const l of settled) archive(l);
+      for (const l of stale) archive(`${l} (expired ${today()})`);
+      if (settled.length) done.push(`${ws} ${settled.length} settled candidate(s) archived`);
+      if (stale.length) done.push(`${ws} ${stale.length} candidate(s) expired`);
+    }
+    // The same Active rule written twice (two writers, one correction): the later copy goes to the archive, ids kept.
+    const seen = new Set(); let dups = 0;
+    for (const l of bulletsOf(text, 'Active Learnings')) {
+      if (!seen.has(ruleCore(l))) { seen.add(ruleCore(l)); continue; }
+      text = removeFrom(text, 'Active Learnings', l); archive(`${l} (duplicate of an Active rule, archived ${today()})`); dups++;
+    }
+    if (dups) done.push(`${ws} ${dups} duplicate rule(s) archived`);
+    // A waiting rule moves up as soon as it fits (room made by /memorise or by hand), oldest first.
+    let up = 0;
+    for (const l of bulletsOf(text, WAIT_RULES)) {
+      if (charsOf([...bulletsOf(text, 'Active Learnings'), l]) > RULES_BUDGET) continue;
+      text = appendTo(removeFrom(text, WAIT_RULES, l), 'Active Learnings', l); up++;
+    }
+    if (up) done.push(`${ws} ${up} waiting rule(s) now Active`);
+    if (text !== start) atomicWrite(file, text);
   }
   const dec = path.join(root, 'DECISIONS.md');
   if (fs.existsSync(dec)) {
     let text = readText(dec);
+    const start = text;
+    const archive = l => {
+      if (sectionBody(text, 'Proposals archive') === null) text = /^## ADR archive/m.test(text) ? text.replace(/^## ADR archive/m, ARCHIVE_HEADER + '## ADR archive') : text.replace(/\s*$/, '') + '\n\n' + ARCHIVE_HEADER;
+      text = appendTo(text, 'Proposals archive', l);
+    };
     const props = sectionBody(text, 'Proposals');
     const items = props === null ? [] : props.split('\n').filter(l => l.startsWith('- '));
     const settled = items.filter(l => SETTLED.test(l));
@@ -312,22 +403,56 @@ function expire(root, wss = []) {
     // A proposal line in ## Facts is a misfiled drain (2026-11-26: 8 settled proposals injected 4 days as current truth).
     const facts = sectionBody(text, 'Facts');
     const misfiled = facts === null ? [] : facts.split('\n').filter(l => /^- \[[a-z]+\] /.test(l));
+    // A dated event in ## Facts (`- YYYY-MM-DD — …`) is a Ledger line written in the wrong section: moved to the Ledger top.
+    const dated = facts === null ? [] : facts.split('\n').filter(l => /^- \d{4}-\d{2}-\d{2} — /.test(l));
     if (settled.length || retired.length || stale.length || misfiled.length) {
       if (props !== null) text = replaceSection(text, 'Proposals', props.split('\n').filter(l => !settled.includes(l) && !retired.includes(l) && !stale.includes(l)).join('\n'));
-      if (misfiled.length) text = replaceSection(text, 'Facts', facts.split('\n').filter(l => !misfiled.includes(l)).join('\n'));
-      if (sectionBody(text, 'Proposals archive') === null) text = /^## ADR archive/m.test(text) ? text.replace(/^## ADR archive/m, ARCHIVE_HEADER + '## ADR archive') : text.replace(/\s*$/, '') + '\n\n' + ARCHIVE_HEADER;
-      for (const l of settled) text = appendTo(text, 'Proposals archive', l);
-      for (const l of retired) text = appendTo(text, 'Proposals archive', `${l} (retired ${today()}: events live in JOURNAL.md)`);
-      for (const l of stale) text = appendTo(text, 'Proposals archive', `${l} (expired ${today()})`);
-      for (const l of misfiled) text = appendTo(text, 'Proposals archive', `${l} (moved out of Facts ${today()})`);
-      atomicWrite(dec, text);
+      if (misfiled.length) text = replaceSection(text, 'Facts', sectionBody(text, 'Facts').split('\n').filter(l => !misfiled.includes(l)).join('\n'));
+      for (const l of settled) archive(l);
+      for (const l of retired) archive(`${l} (retired ${today()}: events live in JOURNAL.md)`);
+      for (const l of stale) archive(`${l} (expired ${today()})`);
+      for (const l of misfiled) archive(`${l} (moved out of Facts ${today()})`);
       if (misfiled.length) done.push(`${misfiled.length} proposal line(s) moved out of Facts`);
       if (settled.length) done.push(`${settled.length} settled proposal(s) archived`);
       if (retired.length) done.push(`${retired.length} [log] proposal(s) retired`);
       if (stale.length) done.push(`${stale.length} proposal(s) expired`);
     }
+    if (dated.length && sectionBody(text, 'Ledger') !== null) {
+      text = prependTo(replaceSection(text, 'Facts', sectionBody(text, 'Facts').split('\n').filter(l => !dated.includes(l)).join('\n')), 'Ledger', dated);
+      done.push(`${dated.length} dated line(s) moved from Facts to the Ledger`);
+    }
+    // The same Facts line twice (same key, same value): the later copy goes to the archive.
+    const seenF = new Set(); let dupF = 0;
+    for (const l of bulletsOf(text, 'Facts')) {
+      const k = `${factKey(l)}\u0000${normFact(factValue(l))}`;
+      if (!factKey(l) || !seenF.has(k)) { seenF.add(k); continue; }
+      text = removeFrom(text, 'Facts', l); archive(`- [fact] ${l.slice(2)} (duplicate of a Facts line, archived ${today()})`); dupF++;
+    }
+    if (dupF) done.push(`${dupF} duplicate fact line(s) archived`);
+    let upF = 0;
+    for (const l of bulletsOf(text, WAIT_FACTS)) { const r = placeFact(text, l); if (r.where === 'facts') { text = r.text; upF++; } }
+    if (upF) done.push(`${upF} waiting fact(s) now in Facts`);
+    if (text !== start) atomicWrite(dec, text);
   }
   return done;
+}
+
+// Memory pressure, read from the sections themselves: sections at SATURATION of their budget or more, entries waiting
+// for room. `signature` changes when any of it changes: the inbox asks again only for something new (see --reviewed).
+function pressure(root, wss = []) {
+  const items = [];
+  const rd = f => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n') : null);
+  for (const ws of [...new Set([...wss, '.'])]) {
+    const t = rd(path.join(root, ws, 'LEARNINGS.md')); if (t === null) continue;
+    const chars = charsOf(bulletsOf(t, 'Active Learnings')), waiting = bulletsOf(t, WAIT_RULES).length;
+    if (chars >= SATURATION * RULES_BUDGET || waiting) items.push({ where: ws, kind: 'rules', chars, budget: RULES_BUDGET, waiting });
+  }
+  const d = rd(path.join(root, 'DECISIONS.md'));
+  if (d !== null) {
+    const chars = charsOf(bulletsOf(d, 'Facts')), waiting = bulletsOf(d, WAIT_FACTS).length;
+    if (chars >= SATURATION * FACTS_BUDGET || waiting) items.push({ where: '.', kind: 'facts', chars, budget: FACTS_BUDGET, waiting });
+  }
+  return { items, waiting: items.reduce((a, i) => a + i.waiting, 0), signature: JSON.stringify(items) };
 }
 
 // Backlog for the alert surfaces: proposals in DECISIONS.md + candidates in every LEARNINGS.md, and the oldest date seen.
@@ -341,7 +466,9 @@ function countPending(root, wss = []) {
   // The root file is counted even once workspaces exist: candidates left there by the light phase still wait for /memorise.
   const candidates = [...new Set([...wss, '.'])].flatMap(ws => count(path.join(root, ws, 'LEARNINGS.md'), 'Candidates'));
   const dates = [...proposals, ...candidates].flatMap(l => l.match(/\b\d{4}-\d{2}-\d{2}\b/g) || []).sort();
-  return { proposals: proposals.length, candidates: candidates.length, oldest: dates[0] || null };
+  // Entries waiting for room (over budget) are shown in the badge too: an approved rule nobody sees must not be silent.
+  const waiting = count(path.join(root, 'DECISIONS.md'), WAIT_FACTS).length + [...new Set([...wss, '.'])].reduce((a, ws) => a + count(path.join(root, ws, 'LEARNINGS.md'), WAIT_RULES).length, 0);
+  return { proposals: proposals.length, candidates: candidates.length, waiting, oldest: dates[0] || null };
 }
 
 // Same layout as core/templates/LEARNINGS.template.md: Active → Candidates → Archived → Drift log.
@@ -396,11 +523,11 @@ function applyCandidate(root, c) {
     // A rule already queued in ## Candidates moves up: its evidence ids come along, the candidate line goes.
     let carried = '';
     if (idx >= 0) { carried = (all[idx].match(/\[toolu_[^\]]*\]/g) || []).join(' '); all.splice(idx, 1); text = all.join('\n'); }
-    const body = sectionBody(text, 'Active Learnings');
-    if (body === null) return `candidate error: no ## Active Learnings in ${c.workspace}/LEARNINGS.md`;
-    const out = replaceSection(text, 'Active Learnings', body.replace(/\s*$/, '') + `\n- ${rule} (owner ${today()}: « ${owner} ») [${c.incident}]${carried ? ' ' + carried : ''}`);
-    atomicWrite(file, out);
-    return `${c.workspace} +1 ACTIVE (owner correction${carried ? `, promoted from ${inRange(idx, arch) ? 'archive' : 'candidates'}` : ''})`;
+    const r = placeRule(text, `- ${rule} (owner ${today()}: « ${owner} ») [${c.incident}]${carried ? ' ' + carried : ''}`);
+    if (!r.text) return `candidate error: no ## Active Learnings in ${c.workspace}/LEARNINGS.md`;
+    atomicWrite(file, r.text);
+    const from = carried ? `, promoted from ${inRange(idx, arch) ? 'archive' : 'candidates'}` : '';
+    return r.where === 'active' ? `${c.workspace} +1 ACTIVE (owner correction${from})` : `${c.workspace} +1 rule WAITING (owner correction, over the rule budget${from})`;
   }
   const body = sectionBody(text, 'Candidates');
   const out = replaceSection(text, 'Candidates', body.replace(/\s*$/, '') + `\n- ${rule} (${today()}) [${c.incident}]`);
@@ -422,7 +549,81 @@ function apply(root, proposal, sessions = []) {
   return done;
 }
 
-module.exports = { apply, expire, replaceSection, sectionBody, countPending, parseJournalBlock };
+module.exports = { apply, expire, replaceSection, sectionBody, countPending, parseJournalBlock, pressure, placeRule, placeFact, memoriseRunning, RULES_BUDGET, FACTS_BUDGET };
+
+// /memorise holds `memorise.lock` in the project's scribe state dir while it consolidates: the worker does not start a
+// run meanwhile (its queue waits), so a consolidation and a scribe write never interleave. Stale after 30 min.
+const MEMORISE_LOCK_MS = 30 * 60 * 1000;
+function memoriseRunning(stateDir) { try { return Date.now() - fs.statSync(path.join(stateDir, 'memorise.lock')).mtimeMs < MEMORISE_LOCK_MS; } catch { return false; } }
+function stateDirOf(root) { return path.join(os.homedir(), '.claude', 'scribe', require('./scribe-trigger.js').slugify(root)); }
+const workspacesOf = root => { try { return fs.readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory() && fs.existsSync(path.join(root, d.name, 'AGENT.md'))).map(d => d.name); } catch { return []; } };
+
+// CLI — the one admission path for writers that are not the scribe (the session's own correction, /memorise):
+//   --add-rule <root> <ws|.> "<line>"   Active rule, or ## Waiting rules when over the workspace budget (line on stdin if omitted)
+//   --add-fact <root> "<line>"          `- **Key**: value (since YYYY-MM-DD)` upserted in ## Facts, or ## Waiting facts
+//   --expire <root>                      run expire() now: duplicates archived, waiting entries that fit moved up
+//   --pressure <root>                    JSON: saturated sections and waiting entries
+//   --reviewed <root> [session_id]       the owner has seen today's pressure: the inbox asks again only when it changes
+//   --lock <root> / --unlock <root>      /memorise's lock (waits ≤ 120 s for a running worker to finish)
+// <root> may be any folder inside the project. Prints one line; exit 1 on a refusal.
+const CLI = ['--add-rule', '--add-fact', '--expire', '--pressure', '--reviewed', '--lock', '--unlock'];
+if (require.main === module && CLI.includes(process.argv[2])) {
+  const [cmd, rootArg, ...rest] = process.argv.slice(2);
+  const root = rootArg && require('./scribe-trigger.js').projectRoot(path.resolve(rootArg));
+  const out = (msg, code = 0) => { console.log(msg); process.exit(code); };
+  if (!root) out(`no project (CLAUDE.md + DECISIONS.md) at or above ${rootArg}`, 1);
+  const wss = workspacesOf(root);
+  const stdinLine = () => { try { return fs.readFileSync(0, 'utf8').trim(); } catch { return ''; } };
+  try {
+    if (cmd === '--add-rule') {
+      const ws = rest[0];
+      const line = (rest.length > 1 ? rest.slice(1).join(' ') : stdinLine()).replace(/\s*\n\s*/g, ' ').trim().replace(/^(?!- )/, '- ');
+      if (!safeWorkspace(ws) || (ws !== '.' && !fs.existsSync(path.join(root, ws)))) out(`refused: workspace "${ws}" is not a folder of ${root}`, 1);
+      if (!/^- (ALWAYS|NEVER)\b/.test(line)) out('refused: a rule starts with ALWAYS or NEVER', 1);
+      const file = path.join(root, ws, 'LEARNINGS.md');
+      ensureLearnings(file, ws);
+      const text = readText(file);
+      const all = [...bulletsOf(text, 'Active Learnings'), ...bulletsOf(text, WAIT_RULES)];
+      const dup = all.find(l => ruleCore(l) === ruleCore(line) || similar(l.slice(2), line.slice(2)));
+      if (dup) out(`already there, nothing written: ${clip(injectedForm(dup), 160)}`);
+      const r = placeRule(text, line);
+      atomicWrite(file, r.text);
+      const chars = charsOf(bulletsOf(r.text, 'Active Learnings'));
+      out(r.where === 'active' ? `written to ${ws}/LEARNINGS.md ## Active Learnings (${chars}/${RULES_BUDGET} chars)`
+        : `${ws} is over its rule budget (${chars}/${RULES_BUDGET} chars): kept whole in ${ws}/LEARNINGS.md ## Waiting rules, NOT injected until /memorise makes room. Tell the owner.`);
+    }
+    if (cmd === '--add-fact') {
+      const line = (rest.length ? rest.join(' ') : stdinLine()).replace(/\s*\n\s*/g, ' ').trim().replace(/^(?!- )/, '- ');
+      if (!/^- \*\*[^*]+\*\*: \S/.test(line)) out('refused: a fact is `- **Key**: value (since YYYY-MM-DD)`', 1);
+      const file = path.join(root, 'DECISIONS.md');
+      const r = placeFact(readText(file), line);
+      if (!r.text) out('refused: no ## Ledger in DECISIONS.md to anchor ## Facts', 1);
+      atomicWrite(file, r.text);
+      const was = r.old === null ? 'new key' : `was: ${r.old}`;
+      out(r.where === 'facts' ? `written to ## Facts (${charsOf(bulletsOf(r.text, 'Facts'))}/${FACTS_BUDGET} chars; ${was})`
+        : `Facts are over budget: kept whole in ## Waiting facts, NOT injected until room is made (${was}). Tell the owner.`);
+    }
+    if (cmd === '--expire') out(expire(root, wss).join(' · ') || 'nothing to do');
+    if (cmd === '--pressure') out(JSON.stringify(pressure(root, wss)));
+    if (cmd === '--reviewed') {
+      const dir = stateDirOf(root); fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'reviewed-pressure.json'), pressure(root, wss).signature);
+      if (rest[0]) fs.writeFileSync(path.join(dir, `inbox-${String(rest[0]).replace(/[^\w-]/g, '_')}.done`), '');
+      try { fs.unlinkSync(path.join(dir, 'pending.json')); } catch {}
+      out('reviewed');
+    }
+    if (cmd === '--lock') {
+      const dir = stateDirOf(root); fs.mkdirSync(dir, { recursive: true });
+      const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+      const worker = () => { try { return Date.now() - fs.statSync(path.join(dir, 'worker.lock')).mtimeMs < 10 * 60 * 1000; } catch { return false; } };
+      for (const t0 = Date.now(); worker() && Date.now() - t0 < 120_000;) sleep(1000);
+      if (worker()) out('a scribe run is still writing: retry in a minute', 1);
+      fs.writeFileSync(path.join(dir, 'memorise.lock'), String(process.ppid));
+      out('locked');
+    }
+    if (cmd === '--unlock') { try { fs.unlinkSync(path.join(stateDirOf(root), 'memorise.lock')); } catch {} out('unlocked'); }
+  } catch (e) { out(`error: ${e.message}`, 1); }
+}
 
 if (require.main === module && process.argv.includes('--selftest')) {
   const assert = require('assert');

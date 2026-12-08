@@ -20,6 +20,7 @@ const STATE_ROOT = path.join(os.homedir(), '.claude', 'scribe');
 const MIN_GAP_MS = 5 * 60 * 1000;   // batch: one worker run per project per 5 min
 const LOCK_STALE_MS = 10 * 60 * 1000;
 const INBOX_MIN = 5, INBOX_DAYS = 3;   // --inbox fires at 5 waiting items, or when the oldest has waited 3 days
+const INBOX_RETRY_MS = Number(process.env.SCRIBE_INBOX_RETRY_MS || 20 * 60 * 1000);   // a request not followed by a drain comes back after this
 
 // State dir per project. The cwd's drive-letter case varies between hosts (D:\ vs d:\), the slug must not:
 // reuse an existing dir that matches case-insensitively, else create it lowercase.
@@ -37,7 +38,7 @@ function projectRoot(dir) {
     if (path.dirname(d) === d) return null;
   }
 }
-module.exports = { projectRoot };
+module.exports = { projectRoot, slugify };
 if (require.main !== module) return;
 
 let input = '';
@@ -63,28 +64,40 @@ process.stdin.on('end', () => {
     fs.mkdirSync(dir, { recursive: true });
 
     // --inbox: the second Stop registration, synchronous (an async hook cannot hold the turn). When the memory
-    // inbox is over the threshold, the session drains it itself: once per session, attended sessions only
-    // (a headless run has no owner to answer a question), never from a turn a Stop hook already continued.
+    // inbox is over the threshold, or the memory is saturated (a section at 80 % of its budget, an entry waiting for
+    // room, a delta the scribe failed to apply), the session drains it itself. Attended sessions only (a headless run
+    // has no owner to answer a question), never from a turn a Stop hook already continued. The request comes back until
+    // a drain ends (`--reviewed` writes inbox-<session>.done); a request the session skipped (it was asking the owner
+    // something) is repeated after INBOX_RETRY_MS. Saturation already reviewed by the owner asks again only once it changed.
     if (process.argv.includes('--inbox')) {
       if (j.hook_event_name !== 'Stop' || j.stop_hook_active || process.env.CLAUDE_CODE_SESSION_ATTENDED !== '1') process.exit(0);
-      const mark = path.join(dir, `inbox-${j.session_id}`);
-      if (fs.existsSync(mark)) process.exit(0);
+      const sid = String(j.session_id).replace(/[^\w-]/g, '_');
+      const mark = path.join(dir, `inbox-${sid}`);
+      if (fs.existsSync(`${mark}.done`)) process.exit(0);
+      try { if (Date.now() - fs.statSync(mark).mtimeMs < INBOX_RETRY_MS) process.exit(0); } catch {}
       // Counted fresh from the memory files, never from pending.json: that snapshot is only rewritten after a
       // worker model call, so a drain that ends in "do nothing" would leave it stale and block every later session.
       const wss = fs.readdirSync(cwd, { withFileTypes: true }).filter(d => d.isDirectory() && fs.existsSync(path.join(cwd, d.name, 'AGENT.md'))).map(d => d.name);
-      const p = require('./scribe-writer.js').countPending(cwd, wss);
+      const writer = require('./scribe-writer.js');
+      const p = writer.countPending(cwd, wss);
       p.total = p.proposals + p.candidates;
       const age = p.oldest ? Math.floor((Date.now() - Date.parse(p.oldest)) / 86400000) : 0;
-      if (!(p.total >= INBOX_MIN || (p.total > 0 && age >= INBOX_DAYS))) process.exit(0);
+      const pr = writer.pressure(cwd, wss);
+      let reviewed = ''; try { reviewed = fs.readFileSync(path.join(dir, 'reviewed-pressure.json'), 'utf8'); } catch {}
+      const saturated = pr.items.length > 0 && pr.signature !== reviewed;
+      let failed = 0; try { failed = fs.readFileSync(path.join(dir, 'failed.jsonl'), 'utf8').split('\n').filter(Boolean).length; } catch {}
+      if (!(p.total >= INBOX_MIN || (p.total > 0 && age >= INBOX_DAYS) || saturated || failed)) process.exit(0);
       fs.writeFileSync(mark, '');
+      const what = [p.total ? `${p.total} item(s) waiting (oldest ${age} d)` : '', saturated ? `memory near or over budget: ${pr.items.map(i => `${i.kind === 'facts' ? 'Facts' : `${i.where} rules`} ${i.chars}/${i.budget} chars${i.waiting ? `, ${i.waiting} waiting for room` : ''}`).join('; ')}` : '', failed ? `${failed} scribe delta(s) that failed to apply` : ''].filter(Boolean).join(' · ');
       process.stdout.write(JSON.stringify({ decision: 'block', reason:
-        `Memory inbox: ${p.total} item(s) waiting in ${cwd} (oldest ${age} d). Drain it before stopping, without asking the owner to type anything. ` +
-        `If your last message asked the owner something, or left their request unfinished, do nothing and stop: that comes first. ` +
+        `Memory inbox: ${what}, in ${cwd}. Drain it before stopping, without asking the owner to type anything. ` +
+        `If your last message asked the owner something, or left their request unfinished, do nothing and stop: that comes first, and this request comes back later. ` +
         `Otherwise launch ONE background subagent briefed to follow ~/.claude/commands/memorise.md for the project root ${cwd}, with two changes: it asks no question and applies no fix. ` +
-        `It applies every decision it can reach from reading, and returns (a) one line per decision, (b) the items it could not settle, (c) the fixes it would apply (file, size of the change). ` +
+        `It applies every decision it can reach from reading (consolidation included: exact duplicates only), and returns (a) one line per decision, (b) the items it could not settle (consolidation proposals included), (c) the fixes it would apply (file, size of the change). ` +
         `Each (b) and (c) item carries the four fields of memorise.md "Asking the owner": where it comes from, what changes, its advice, why it hesitates. ` +
         `Tell the owner in one line that the memory inbox is being processed, then end your turn. When the subagent reports: print (a) in a few lines; ` +
-        `if (b) or (c) is not empty, ask ONE AskUserQuestion written as memorise.md "Asking the owner" says and apply the answer as memorise.md says; then delete ${path.join(dir, 'pending.json')}.` }));
+        `if (b) or (c) is not empty, ask ONE AskUserQuestion written as memorise.md "Asking the owner" says (4 questions at most, the rest kept for next time) and apply the answer as memorise.md says; ` +
+        `then run \`node "${path.join(__dirname, 'scribe-writer.js')}" --reviewed "${cwd}" ${sid}\`.` }));
       process.exit(0);
     }
 
@@ -140,14 +153,18 @@ process.stdin.on('end', () => {
 
     // 4. catch-up: another project whose queue has waited longer than the worker's max wait and
     //    has no running worker gets its worker launched too (its own session may never Stop again).
+    //    A taken queue left by a crashed run (queue.<pid>.processing) counts too: the worker folds it in.
     try {
       for (const other of fs.readdirSync(STATE_ROOT)) {
         if (other === slug) continue;
-        const od = path.join(STATE_ROOT, other); const oq = path.join(od, 'queue.jsonl');
-        let age = 0; try { age = Date.now() - fs.statSync(oq).mtimeMs; } catch { continue; }
+        const od = path.join(STATE_ROOT, other);
+        let qs = []; try { qs = fs.readdirSync(od).filter(f => f === 'queue.jsonl' || /^queue\.\d+\.processing$/.test(f)).map(f => path.join(od, f)); } catch { continue; }
+        let age = Infinity; for (const f of qs) try { age = Math.min(age, Date.now() - fs.statSync(f).mtimeMs); } catch {}
+        if (!qs.length || age === Infinity) continue;
         let olocked = false; try { olocked = Date.now() - fs.statSync(path.join(od, 'worker.lock')).mtimeMs < LOCK_STALE_MS; } catch {}
         if (age > 20 * 60 * 1000 && !olocked) {
-          let ocwd = null; try { ocwd = JSON.parse(fs.readFileSync(oq, 'utf8').split('\n').filter(Boolean)[0]).cwd; } catch {}
+          let ocwd = null;
+          for (const f of qs) { if (ocwd) break; try { ocwd = JSON.parse(fs.readFileSync(f, 'utf8').split('\n').filter(Boolean)[0]).cwd; } catch {} }
           if (ocwd && fs.existsSync(ocwd)) launch(other, ocwd);
         }
       }

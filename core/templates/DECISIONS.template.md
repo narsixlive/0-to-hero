@@ -23,7 +23,7 @@ choice in the **ADR archive**. A behavioral rule is none of these — a cross-wo
 via `/gotcha` (root CLAUDE.md), a workspace one is a Learning in `<workspace>/LEARNINGS.md`.
 
 ## Facts (current)
-<!-- One line per key, written by /memorise. Injected whole at SessionStart: only what is true now. -->
+<!-- One line per key, written by /memorise (`scribe-writer.js --add-fact`). Injected whole at SessionStart: only what is true now. Budget 4,500 chars (MEMORY_FACTS_BUDGET): over it a new value waits whole under ## Waiting facts until /memorise makes room. -->
 <!-- Format: `- **Key**: value (since YYYY-MM-DD)` — reuse a key when the same thing changes. The scribe writes a value only when the owner stated it in their own words (traced in ## Proposals archive); otherwise it marks the line `⚠ disputed → new (date)` and queues a proposal. -->
 
 ## Proposals
@@ -33,7 +33,7 @@ via `/gotcha` (root CLAUDE.md), a workspace one is a Learning in `<workspace>/LE
 ## Ledger (facts of record)
 <!-- Dated log, newest first. 5 newest injected at SessionStart ("**Key** changed" lines skipped: Facts carries them); grep the rest. -->
 <!-- Format: `- YYYY-MM-DD — [decision or event]` — one line, factual, no rationale. Routine work is not a ledger line (it lives in JOURNAL.md, written by the scribe). -->
-<!-- Written by /memorise only (the owner validates); the scribe never writes here. -->
+<!-- Written by /memorise only (the owner validates); the scribe only moves here a dated line found misfiled in ## Facts. -->
 
 ---
 

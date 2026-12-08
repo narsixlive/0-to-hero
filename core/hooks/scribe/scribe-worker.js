@@ -28,6 +28,7 @@ const fileMemory = require('./file-memory.js');
 const slug = process.argv[2];
 const DRY = process.argv.includes('--dry-run');
 const FLUSH = process.argv.includes('--flush'); // /memorise step 0: read every queued delta now, however small
+const REPLAY = process.argv.includes('--replay-failed'); // /memorise step 0: re-apply what failed.jsonl set aside
 if (!slug) process.exit(1);
 
 const STATE_ROOT = path.join(os.homedir(), '.claude', 'scribe');
@@ -419,10 +420,43 @@ function acquireLock(lock) {
 module.exports = { verify, hasSignal, alert, deltaFor, acquireLock, render, memorySnapshot };
 if (require.main === module) main();
 
+// --replay-failed: each failed.jsonl entry is applied again: its stored proposal, or (the model call had failed) a new
+// model call on its stored delta. An entry that applies without error leaves the file; the others stay, with the new
+// errors. Runs under the worker lock, the daily budget applies to the model calls.
+function replayFailed() {
+  const ff = path.join(STATE, 'failed.jsonl');
+  const items = readJsonl(ff);
+  if (!items.length) { console.log('replay: nothing set aside'); return; }
+  const keep = []; const report = [];
+  for (const it of items) {
+    let prop = it.proposal;
+    const wss = workspaces(it.root);
+    if (!prop) {
+      if (DRY || tokensToday() >= DAILY_BUDGET) { keep.push(it); report.push(`${it.session_id.slice(0, 8)}: kept (${DRY ? 'dry run' : 'daily budget'})`); continue; }
+      const delta = `=== SESSION ${it.session_id} ===\n${it.delta}`;
+      const res = runModel(it.root, PROMPT(it.root, wss, memorySnapshot(it.root, wss, delta, [it.session_id], true), delta));
+      fs.appendFileSync(path.join(STATE, 'usage.jsonl'), JSON.stringify({ date: today(), ts: Date.now(), sessions: [it.session_id], tokens: res.tokens, cost: res.cost, ms: res.ms, turns: res.turns, model: res.model || null, usage: res.usage, delta_chars: delta.length, ok: !res.error, replay: true }) + '\n');
+      if (res.error) { keep.push({ ...it, errors: [res.error] }); report.push(`${it.session_id.slice(0, 8)}: model error, kept`); continue; }
+      prop = verify(res.proposal, delta, wss).proposal;
+    }
+    if (DRY) { keep.push(it); report.push(`${it.session_id.slice(0, 8)}: would apply ${JSON.stringify(prop).length} chars`); continue; }
+    const done = writer.apply(it.root, prop, [it.session_id]);
+    const errors = done.filter(d => / error: /.test(d));
+    if (errors.length) { keep.push({ ...it, proposal: prop, errors }); report.push(`${it.session_id.slice(0, 8)}: still failing (${errors.join(' · ').slice(0, 160)})`); }
+    else report.push(`${it.session_id.slice(0, 8)}: applied (${done.join(' · ').slice(0, 160) || 'nothing new'})`);
+  }
+  if (!DRY) { const tmp = ff + '.tmp'; fs.writeFileSync(tmp, keep.map(k => JSON.stringify(k)).join('\n') + (keep.length ? '\n' : '')); fs.renameSync(tmp, ff); if (!keep.length) fs.unlinkSync(ff); }
+  log(`replay: ${report.join(' | ')}`);
+  console.log(`replay: ${report.join('\n')}`);
+}
+
 function main() {
   fs.mkdirSync(path.join(STATE, 'cursors'), { recursive: true });
   const lock = path.join(STATE, 'worker.lock');
   if (!acquireLock(lock)) { log('skip: locked'); return; }
+  // /memorise is consolidating this project: no write meanwhile, the queue waits for the next Stop (or its --unlock).
+  if (writer.memoriseRunning(STATE)) { log('skip: /memorise holds the lock'); try { fs.unlinkSync(lock); } catch {} return; }
+  if (REPLAY) { try { replayFailed(); } catch (e) { log(`replay ERROR ${e.stack || e}`); console.error(`replay failed: ${e.message}`); } finally { try { fs.unlinkSync(lock); } catch {} } return; }
   const qf = path.join(STATE, 'queue.jsonl');
   const taken = path.join(STATE, `queue.${process.pid}.processing`);
   const requeue = entries => { if (!DRY && entries.length) fs.appendFileSync(qf, entries.map(e => JSON.stringify(e)).join('\n') + '\n'); };
@@ -431,16 +465,20 @@ function main() {
   const setCursor = (id, line) => { if (!DRY) fs.writeFileSync(path.join(STATE, 'cursors', `${id}.json`), JSON.stringify({ line, ts: Date.now() })); };
   const failFile = id => path.join(STATE, `fail-${id}`);
   const failures = id => { try { return Number(fs.readFileSync(failFile(id), 'utf8')) || 0; } catch { return 0; } };
-  // Do not acknowledge the delta: retry next run, give up after MAX_APPLY_FAILURES (cursor advanced, alert).
-  const retryOrGiveUp = (what, errors) => {
+  // Do not acknowledge the delta: retry next run; after MAX_APPLY_FAILURES the cursor advances (the live queue must
+  // not stall) but the delta itself, and the proposal when the model answered, go to failed.jsonl: replayed by
+  // `--replay-failed` (/memorise step 0), counted by the inbox until then. Nothing is dropped.
+  const retryOrGiveUp = (what, errors, proposal = null) => {
     const giveUp = []; const retry = [];
     for (const { e, d } of batch) {
       const n = failures(e.session_id) + 1;
-      if (n >= MAX_APPLY_FAILURES) { setCursor(e.session_id, d.line); try { fs.unlinkSync(failFile(e.session_id)); } catch {} giveUp.push(e.session_id.slice(0, 8)); }
-      else { fs.writeFileSync(failFile(e.session_id), String(n)); retry.push({ ...e, flush: true }); }
+      if (n >= MAX_APPLY_FAILURES) {
+        fs.appendFileSync(path.join(STATE, 'failed.jsonl'), JSON.stringify({ ts: new Date().toISOString(), root: e.cwd, session_id: e.session_id, transcript_path: e.transcript_path, from: d.from, to: d.line, what, errors, proposal, delta: d.text }) + '\n');
+        setCursor(e.session_id, d.line); try { fs.unlinkSync(failFile(e.session_id)); } catch {} giveUp.push(e.session_id.slice(0, 8));
+      } else { fs.writeFileSync(failFile(e.session_id), String(n)); retry.push({ ...e, flush: true }); }
     }
     requeue(retry);
-    alert(`scribe: ${what} — ${errors.join(' · ').slice(0, 300)}${giveUp.length ? ` — gave up on ${giveUp.join(', ')} after ${MAX_APPLY_FAILURES} tries` : ' — delta kept for retry'} (see worker.log)`);
+    alert(`scribe: ${what} — ${errors.join(' · ').slice(0, 300)}${giveUp.length ? ` — set aside ${giveUp.join(', ')} after ${MAX_APPLY_FAILURES} tries in failed.jsonl, replayed by /memorise` : ' — delta kept for retry'} (see worker.log)`);
   };
   let batch = [];
   let q = [];
@@ -525,11 +563,11 @@ function main() {
     try {
       const pending = writer.countPending(root, wss);
       const ageDays = pending.oldest ? Math.floor((Date.now() - Date.parse(pending.oldest)) / 86400000) : 0;
-      pending.total = pending.proposals + pending.candidates; pending.ageDays = ageDays; pending.alert = pending.total > 0;
+      pending.total = pending.proposals + pending.candidates + pending.waiting; pending.ageDays = ageDays; pending.alert = pending.total > 0;
       fs.writeFileSync(path.join(STATE, 'pending.json'), JSON.stringify({ ...pending, ts: Date.now() }));
     } catch (e) { log(`pending count failed: ${e.message}`); }
     journal({ sessions: batch.map(({ e, d }) => ({ id: e.session_id, from: d.from, to: d.line, partial: d.partial })), tokens: res.tokens, rejected, applied: done, proposal: ok });
-    if (errors.length) retryOrGiveUp('apply errors', errors); // writer failed on part of the proposal
+    if (errors.length) retryOrGiveUp('apply errors', errors, ok); // writer failed on part of the proposal
     else {
       for (const { e, d } of batch) { setCursor(e.session_id, d.line); try { fs.unlinkSync(failFile(e.session_id)); } catch {} }
       // A cut delta has more behind it: process the remainder right away.
