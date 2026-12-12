@@ -400,6 +400,17 @@ function verify(proposal, delta, wss = null) {
 }
 
 // Exclusive lock. A lock older than 10 min is stale (crashed worker): moved away once, then retried.
+// A scheduled routine (`claude -p`, nobody attending) that found nothing (no fact, note, fix or candidate) leaves one
+// journal line and no Current state: 16 of 24 Agents Marketing sessions were routines saying "nothing to report", and
+// their blocks pushed the real sessions' Next out of the injected history. A routine that found something keeps it all.
+// ponytail: "found" = verified facts/notes/fixes/candidates; a routine whose only output is state lines is shrunk too.
+function routineShrink(p, batch) {
+  if (!batch.length || !batch.every(b => b.e.headless) || p.facts.length || p.log.length || p.fixes.length || p.candidates.length) return;
+  p.state = [];
+  if (p.summary?.did?.length) p.summary = { did: p.summary.did.slice(0, 1), next: null, in_short: null, evidence: p.summary.evidence, routine: true };
+  else p.summary = null;
+}
+
 function acquireLock(lock) {
   const stale = f => Date.now() - fs.statSync(f).mtimeMs > 10 * 60 * 1000;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -417,7 +428,7 @@ function acquireLock(lock) {
   return false;
 }
 
-module.exports = { verify, hasSignal, alert, deltaFor, acquireLock, render, memorySnapshot };
+module.exports = { verify, hasSignal, alert, deltaFor, acquireLock, render, memorySnapshot, routineShrink };
 if (require.main === module) main();
 
 // --replay-failed: each failed.jsonl entry is applied again: its stored proposal, or (the model call had failed) a new
@@ -549,6 +560,7 @@ function main() {
     }
     if (res.fallback && !DRY) fallbackWatch();
     const { proposal: ok, rejected } = verify(res.proposal, delta, wss);
+    routineShrink(ok, batch);
     // Files the batch's sessions really edited (whole transcripts + subagents, read from the tool calls, not the model):
     // the Files line of the journal block, read by the file-memory hook. A failure costs the line, never the run.
     try { ok.files = fileMemory.journalFiles(root, batch.flatMap(b => fileMemory.filesTouched(b.e.transcript_path))); } catch (e) { log(`files failed: ${e.message}`); }

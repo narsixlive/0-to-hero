@@ -154,6 +154,12 @@ if (spawnSync(bash, ['-c', 'command -v awk'], { encoding: 'utf8' }).status === 0
   const r2 = spawnSync(bash, [path.join(__dirname, '..', 'inject-journal.sh')], { encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: root, HOME: home, JOURNAL_MAX_CHARS: '1500' } });
   const c2 = JSON.parse(r2.stdout).hookSpecificOutput.additionalContext;
   assert(c2.length <= 1500 && c2.includes('### 2026-10-25'), 'over the cap: index lines go before the newest block: ' + c2.length);
+  // Routine blocks (a scheduled run that found nothing) are neither shown nor indexed: they never push a real block out.
+  const rj = ['# Journal', ''];
+  for (let i = 0; i < 6; i++) rj.push(`### 2026-11-${String(20 - i).padStart(2, '0')} — session r${i}${i % 2 ? '' : ' (routine)'}`, `- line ${i}`, '');
+  fs.writeFileSync(P('JOURNAL.md'), rj.join('\n'));
+  const c3 = JSON.parse(spawnSync(bash, [path.join(__dirname, '..', 'inject-journal.sh')], { encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: root, HOME: home } }).stdout).hookSpecificOutput.additionalContext;
+  assert(c3.includes('### 2026-11-19') && c3.includes('### 2026-11-15') && !/routine|line [024]/.test(c3), 'routine blocks skipped, 3 real blocks shown: ' + c3);
 } else console.log('skip: bash not found, inject-journal.sh index not checked');
 
 // ---- 5. backfill ----

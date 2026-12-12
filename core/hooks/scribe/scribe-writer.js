@@ -164,7 +164,9 @@ function applyJournal(root, j, sessions = [], events = [], files = []) {
   const tagOf = b => (b.match(/^### \d{4}-\d{2}-\d{2} — session (\S+)/) || [])[1];
   const own = blocks.filter(b => tagOf(b) && shares(tagOf(b), ids));
   const rest = blocks.filter(b => !own.includes(b));
-  const head = `### ${today()} — session ${unionTag(own.map(tagOf), ids)}`;
+  // A routine that found nothing (scribe-worker.js routineShrink) marks its head; a block that was ever full stays full.
+  const routine = j?.routine && own.every(b => / \(routine\)$/.test(b.split('\n')[0].trimEnd()));
+  const head = `### ${today()} — session ${unionTag(own.map(tagOf), ids)}${routine ? ' (routine)' : ''}`;
   const old = parseJournalBlock(['', ...[...own].reverse()].join('\n'));   // file is newest first: oldest block's lines first
   const seen = new Set(old.did.map(normFact));
   const allDid = [...old.did, ...did.filter(l => !seen.has(normFact(l)) && seen.add(normFact(l)))];

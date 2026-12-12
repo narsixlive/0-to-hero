@@ -28,7 +28,7 @@ done
 # 0. Kit updates: the repo's UPDATES.md is fetched in the background at most once a day (never delays the start) into
 #    ~/.claude/kit-updates/; entries newer than KIT_VERSION (the kit this hook was installed from) are told to the user,
 #    at most once a day. ZERO_TO_HERO_NO_UPDATE_CHECK=1 turns the fetch off.
-KIT_VERSION=2026-12-08   # = the newest UPDATES.md entry (kit-updates.check.js asserts it)
+KIT_VERSION=2026-12-12   # = the newest UPDATES.md entry (kit-updates.check.js asserts it)
 KIT_URL=${ZERO_TO_HERO_UPDATES_URL:-https://raw.githubusercontent.com/narsixlive/0-to-hero/master/UPDATES.md}
 upd_dir="${HOME}/.claude/kit-updates"
 kit=""
@@ -123,8 +123,8 @@ if [[ -f "${journal}" ]]; then
             for (i = from + 1; i <= d; i++) print did[i]
             head = ""; short = ""; nxt = ""; d = 0
         }
-        /^### / { flush(); if (++k > n) exit; head = $0; next }
-        k < 1 { next }
+        /^### / { flush(); skip = / \(routine\)$/; if (skip) next; if (++k > n) exit; head = $0; next }
+        k < 1 || skip { next }
         /^- In short \(covers / { short = $0; next }
         /^- Next: / { nxt = $0; next }
         /^- Files: / { next }
@@ -151,7 +151,7 @@ if [[ -f "${journal}" && "${INDEX}" -gt 0 ]]; then
             if (length(line) > cap) { line = substr(line, 1, cap); sub(/ [^ ]*$/, "", line); line = line " …" }
             print "- " date " — " line
         }
-        /^### / { out(); k++; want = (k > n && k <= n + m); date = substr($0, 5, 10); next }
+        /^### / { out(); if (/ \(routine\)$/) { want = 0; next } k++; want = (k > n && k <= n + m); date = substr($0, 5, 10); next }
         want && /^- In short \(covers / { short = $0; sub(/^- In short \(covers [0-9]+ lines?\): /, "", short); next }
         want && first == "" && /^- / && !/^- Next: / && !/^- Files: / && !/^- [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] — / { first = substr($0, 3) }
         END { out() }

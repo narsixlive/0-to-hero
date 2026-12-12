@@ -5,6 +5,7 @@
 - **A workspace = a folder containing `AGENT.md`, listed in the Routing table.** Nothing else at the root is a workspace, ever. Enumerate workspaces with `rtk find AGENT.md` — never by guessing from folder names.
 - **Everything else at the root is support, never a workspace** — config (`.claude/`), CI (`.github/`), local data/output, `_private/` (sensitive data), and `docs/`. Each is declared in `## Structure`; none is routed as a workspace.
 - **All meta-docs live in `docs/`** — roadmap, construction/reference plan, audits, readiness reports, research notes. Never create them at the root. Routing points to the *living* ones (`docs/ROADMAP.md`, `docs/PLAN.md`); finished or snapshot docs stay in `docs/` unreferenced (consulted on demand). A doc stays findable because something **points** to it, not because of where it sits.
+- **A living plan or strategy doc is edited in place, never appended to.** A changed value replaces the old one where it stands; the old value moves to the doc's `## History` with its date. No dated "update" sections stacked at the end: they contradict each other and the doc drifts back to its old size.
 - **`docs/` is reserved for meta-docs — never name a workspace `docs/`.** A documentation workspace takes a role name (`documentation/`, `writing/`).
 
 ## Shell

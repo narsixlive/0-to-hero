@@ -1,6 +1,7 @@
 # Memory scribe (v0.6 — sorter, append-only journal, no nag)
 
 Background scribe that reads each session's transcript delta and writes the memory files while the session runs.
+A scheduled routine (`claude -p`, `CLAUDE_CODE_SESSION_ATTENDED` not `1`) that found nothing — no fact, note, fix or candidate — leaves one did line under a `### … (routine)` head and no Current state; the session start skips routine blocks.
 It writes **history** directly — `JOURNAL.md` (one block per session: an `In short` line recomputed every 4 new lines or at session end, next, the did lines appended run after run and never rewritten, and up to 8 notes per run: one dated line
 each, typed `discovery` / `gotcha` / `bugfix` / `decision` / `change`, with its evidence id, no review), `<ws>/CONTEXT.md ## Current state`
 (one block per recent session), an `## Active Learnings` rule only when it quotes the owner's own correction, and a `Facts`

@@ -129,9 +129,11 @@ process.stdin.on('end', () => {
 
     // 1. queue this turn (SessionEnd = flush: the worker processes the session's delta now,
     //    whatever its size, and the batch gap does not apply)
+    //    headless = nobody attends the session (a scheduled `claude -p` routine): the worker shrinks a run that found nothing.
     const flush = j.hook_event_name === 'SessionEnd';
     fs.appendFileSync(path.join(dir, 'queue.jsonl'), JSON.stringify({
       session_id: j.session_id, transcript_path: j.transcript_path, cwd, from: process.env.CLAUDE_PROJECT_DIR ? 'project_dir' : 'cwd', ts: Date.now(), flush,
+      ...(process.env.CLAUDE_CODE_SESSION_ATTENDED !== '1' ? { headless: true } : {}),
     }) + '\n');
 
     // 2. surface the previous run's report, once

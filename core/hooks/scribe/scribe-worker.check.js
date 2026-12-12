@@ -232,5 +232,26 @@ runBoth();
 assert.strictEqual((reportOf().match(/5\/5 calls refused by claude-sonnet-5-5 today/g) || []).length, 1, '5th fallback today: daily alert: ' + reportOf());
 runBoth();
 assert.strictEqual((reportOf().match(/calls refused by .* today/g) || []).length, 1, 'daily alert once per day: ' + reportOf());
+// Routine (headless) run that found nothing: one did line, no Next, no state, block head marked; found something: untouched.
+{
+  const { routineShrink } = require('./scribe-worker.js');
+  const W = require('./scribe-writer.js');
+  const mk = () => ({ state: [{ workspace: 'w', lines: ['nothing to report'] }], summary: { did: ['Checked feeds: nothing new', 'second'], next: 'wait', in_short: 'x', evidence: [] }, facts: [], log: [], fixes: [], candidates: [] });
+  const h = [{ e: { headless: true } }];
+  const a = mk(); routineShrink(a, h);
+  assert.deepStrictEqual([a.state, a.summary.did, a.summary.next, a.summary.routine], [[], ['Checked feeds: nothing new'], null, true], 'nothing found: shrunk');
+  const b = mk(); b.log = [{ text: 'new lead' }]; routineShrink(b, h);
+  assert.strictEqual(b.summary.did.length, 2, 'found something: full block');
+  const c = mk(); routineShrink(c, [...h, { e: {} }]);
+  assert.strictEqual(c.state.length, 1, 'an attended session in the batch: full block');
+  const r = path.join(tmp, 'routine'); fs.mkdirSync(r);
+  W.apply(r, a, ['rrrr1111-x']);
+  assert.ok(/### [\d-]+ — session rrrr1111 \(routine\)\n- Checked feeds: nothing new\n$/.test(fs.readFileSync(path.join(r, 'JOURNAL.md'), 'utf8')), 'routine head: ' + fs.readFileSync(path.join(r, 'JOURNAL.md'), 'utf8'));
+  W.apply(r, { summary: { did: ['Found 3 leads'], next: 'send', evidence: [] } }, ['rrrr1111-x']);
+  const jr = fs.readFileSync(path.join(r, 'JOURNAL.md'), 'utf8');
+  assert.ok(!jr.includes('(routine)') && jr.includes('- Next: send') && (jr.match(/^### /gm) || []).length === 1, 'a later run that found something: plain block: ' + jr);
+  W.apply(r, a, ['rrrr1111-x']);
+  assert.ok(!fs.readFileSync(path.join(r, 'JOURNAL.md'), 'utf8').includes('(routine)'), 'a block once full never turns routine');
+}
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('scribe-worker.check: ok');
